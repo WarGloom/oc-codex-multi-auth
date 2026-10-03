@@ -4291,6 +4291,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 				fallbackOnUnsupportedCodexModel,
 				fallbackToGpt52OnUnsupportedGpt53,
 				customChain: unsupportedCodexFallbackChain,
+				autoFallbackConfig: pluginConfig,
 			});
 			// A persistent-effort request never degrades onto a model without
 			// that effort; the original unsupported-model error is returned.
@@ -5102,6 +5103,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 									isDefaultAutoFallbackModel(
 										model,
 										attemptedUnsupportedFallbackModels,
+										pluginConfig,
 									)
 								) {
 									const rejected = new Set<string>();
