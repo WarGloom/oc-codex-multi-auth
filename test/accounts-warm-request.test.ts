@@ -20,7 +20,9 @@ import { CODEX_BASE_URL } from "../lib/constants.js";
 // A real `Response` so `ok`, headers and body semantics match production
 // instead of a hand-rolled object behind a type assertion.
 function fakeResponse(status: number, bodyText = ""): Response {
-	return new Response(bodyText, { status });
+	return new Response(bodyText || (status === 200
+		? 'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n'
+		: ""), { status });
 }
 
 const PARAMS = {
@@ -180,14 +182,9 @@ describe("warmAccountWindow (#182)", () => {
 		await expect(warmAccountWindow({ ...PARAMS, fetchImpl })).rejects.toThrow(/HTTP 500/);
 	});
 
-	it("falls back to body.cancel() when the body is not a readable stream", async () => {
-		const cancel = vi.fn(async () => undefined);
-		const fetchImpl = vi.fn(
-			async () =>
-				({ ok: true, status: 200, body: { cancel } }) as unknown as Response,
-		);
-		await warmAccountWindow({ ...PARAMS, fetchImpl });
-		expect(cancel).toHaveBeenCalledTimes(1);
+	it("rejects HTTP 200 without a body", async () => {
+		const fetchImpl = vi.fn(async () => new Response(null));
+		await expect(warmAccountWindow({ ...PARAMS, fetchImpl })).rejects.toThrow(/no completed response/);
 	});
 
 	// Regression: cancelling the SSE body on the first byte bills zero tokens,
@@ -216,8 +213,8 @@ describe("warmAccountWindow (#182)", () => {
 					},
 				};
 			},
-			async cancel() {
-				// Cancellation is optional for these assertions; reads prove consumption.
+			cancel() {
+				return Promise.resolve();
 			},
 		};
 		return {
@@ -317,35 +314,60 @@ describe("warmAccountWindow (#182)", () => {
 		expect(pulls()).toBe(3);
 	});
 
-	it("treats a bare error event as terminal", async () => {
+	it("rejects a bare error event without reading the rest", async () => {
 		const { response, pulls } = terminalSseResponse([
 			`data: ${JSON.stringify({ type: "error", error: { message: "upstream failed" } })}\n\n`,
 			`data: ${JSON.stringify({ type: "response.in_progress", response: { status: "in_progress" } })}\n\n`,
 		]);
 		const fetchImpl = vi.fn(async () => response);
-		const result = await warmAccountWindow({ ...PARAMS, fetchImpl });
-		expect(result.status).toBe("opened");
+		await expect(warmAccountWindow({ ...PARAMS, fetchImpl })).rejects.toThrow(/no completed response/);
 		expect(pulls()).toBe(1);
 	});
 
-	it("treats a stream that closes without a terminal event as opened", async () => {
+	it("rejects a stream that closes without a terminal event", async () => {
 		const { response } = terminalSseResponse([
 			`data: ${JSON.stringify({ type: "response.created", response: { status: "in_progress" } })}\n\n`,
 		]);
 		const fetchImpl = vi.fn(async () => response);
-		const result = await warmAccountWindow({ ...PARAMS, fetchImpl });
-		expect(result.status).toBe("opened");
+		await expect(warmAccountWindow({ ...PARAMS, fetchImpl })).rejects.toThrow(/no completed response/);
 	});
 
-	it("keeps a mid-drain transport failure as opened (request already accepted)", async () => {
+	it("propagates a mid-drain transport failure", async () => {
 		const stream = new ReadableStream<Uint8Array>({
 			pull(controller) {
 				controller.error(new Error("ECONNRESET"));
 			},
 		});
 		const fetchImpl = vi.fn(async () => new Response(stream, { status: 200 }));
-		const result = await warmAccountWindow({ ...PARAMS, fetchImpl });
-		expect(result.status).toBe("opened");
+		await expect(warmAccountWindow({ ...PARAMS, fetchImpl })).rejects.toThrow("ECONNRESET");
+	});
+
+	it("cancels the remaining stream after a completed response", async () => {
+		const cancel = vi.fn();
+		const response = new Response(new ReadableStream({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode(
+					'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+				));
+			},
+			cancel,
+		}));
+		await warmAccountWindow({ ...PARAMS, fetchImpl: vi.fn(async () => response) });
+		expect(cancel).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		'data: {"type":"error","error":{"message":"account unavailable"}}\n\n',
+		'data: {"type":"response.failed","response":{"status":"failed","error":{"message":"account unavailable"}}}\n\n',
+		'data: {"type":"response.incomplete","response":{"status":"incomplete"}}\n\n',
+		'data: {"type":"response.created","response":{"status":"in_progress"}}\n\n',
+		'',
+		'{"status":"failed"}',
+		'{"rate_limit":{}}',
+	])("rejects HTTP 200 without successful completion: %s", async (body) => {
+		await expect(warmAccountWindow({
+			...PARAMS, fetchImpl: vi.fn(async () => new Response(body)),
+		})).rejects.toThrow();
 	});
 
 	it("propagates a network error from fetch", async () => {

@@ -22,7 +22,7 @@ import {
 	DEFAULT_UNSUPPORTED_CODEX_FALLBACK_CHAIN,
 } from "../request/fetch-helpers.js";
 import { getReasoningConfig } from "../request/request-transformer.js";
-import { MAX_SSE_SIZE, readBoundedResponseText } from "../request/response-handler.js";
+import { MAX_SSE_SIZE, processSsePayload, readBoundedResponseText } from "../request/response-handler.js";
 import { shapeBodyForModel } from "../request/helpers/responses-lite.js";
 import { GPT_6_LUNA_MODEL_ID } from "../request/helpers/model-map.js";
 import { sanitizeCodexApiErrorMessage } from "../codex-usage.js";
@@ -88,31 +88,6 @@ function getWarmMaxModelAttempts(): number {
 /** Hard ceiling on a warm request so a hung upstream cannot wedge the batch. */
 const WARM_TIMEOUT_MS = 15_000;
 
-/**
- * `"type"` values that mark a Responses-API SSE stream as terminal. Together
- * with the bare `[DONE]` data payload (OpenAI's stream sentinel for
- * `/v1/responses`), once the server emits one of these it has finished
- * generating the response, so its usage has been finalized: reading past this
- * point buys nothing for a warm ping.
- *
- * These are *event*-level markers, not transport-level ones: the HTTP
- * chunked-transfer terminator (`0\r\n\r\n`) is consumed by the fetch layer
- * before any body chunk reaches this code, and SSE frames may be split across
- * chunks or coalesced into one, so the drain assembles complete frames
- * (delimited by a blank line) before inspecting them.
- */
-const TERMINAL_SSE_TYPES: ReadonlySet<string> = new Set([
-	"error",
-	"response.completed",
-	"response.failed",
-	"response.incomplete",
-	"response.error",
-	"response.done",
-]);
-
-/** The bare SSE sentinel — must be the entire data payload, not text inside one. */
-const SSE_DONE_PAYLOAD = "[DONE]";
-
 export interface WarmRequestParams {
 	accountId: string;
 	accessToken: string;
@@ -169,27 +144,6 @@ export async function buildWarmRequestBody(model = WARM_MODEL): Promise<RequestB
 	};
 }
 
-/**
- * Drain the warm-ping SSE stream until it reaches a terminal state, so the
- * upstream finalizes (bills) the request and the account's rolling usage
- * window actually starts ticking.
- *
- * The previous implementation called `response.body.cancel()` as soon as the
- * 2xx headers arrived. Aborting a Responses-API stream before generation
- * completes bills zero tokens, so an account whose window had never started
- * kept reporting `notStarted: true` from `GET /wham/usage` — the tool reported
- * `warmed` but no window ever opened. Draining to a terminal event (or natural
- * stream close) is cheap for a one-line ping and guarantees the usage is
- * registered.
- *
- * The same AbortController that bounds the initial POST also bounds this read
- * (`signal`): if the warm timeout fires mid-stream, the read rejects, which is
- * caught and treated as opened — matching the existing "2xx = opened"
- * contract, since the request was already accepted and in flight.
- *
- * Defensive: a body without `getReader` (test doubles, non-standard runtimes)
- * keeps the historical cancel-only behavior.
- */
 /**
  * Split decoded SSE payload into complete frames and the trailing incomplete
  * fragment.
@@ -260,104 +214,51 @@ function sseFrameData(frame: string): string | undefined {
 	return data;
 }
 
-/**
- * Decide whether a COMPLETE SSE frame is terminal.
- *
- * Deliberately strict: `[DONE]` must be the data payload in full (not literal
- * text the model happened to emit as output), and a terminal `type` must be
- * the top-level field of the event's JSON. The previous approach scanned the
- * raw accumulated bytes with a substring regex, so an ordinary event like
- * `data: {"type":"response.output_text.delta","delta":"[DONE]"}` stopped the
- * drain before generation finished — the window never opened while the tool
- * reported success.
- */
-function isTerminalSseFrame(frame: string): boolean {
-	const data = sseFrameData(frame);
-	if (data === undefined) return false;
-	const trimmed = data.trim();
-	if (trimmed === SSE_DONE_PAYLOAD) return true;
-	if (!trimmed.startsWith("{")) return false;
-	try {
-		const event = JSON.parse(trimmed) as { type?: unknown };
-		return typeof event.type === "string" && TERMINAL_SSE_TYPES.has(event.type);
-	} catch {
-		return false;
-	}
+function isCompletedWarmResponse(response: unknown): boolean {
+	return response !== null && typeof response === "object" &&
+		"status" in response && response.status === "completed" &&
+		!("error" in response && response.error);
 }
 
-async function drainWarmStream(
-	response: Response,
-	signal: AbortSignal,
-): Promise<void> {
-	const body = response.body;
-	if (!body) return;
-	if (typeof body.getReader !== "function") {
-		const cancellable = body as unknown as { cancel?: (reason?: unknown) => Promise<unknown> };
-		try {
-			await cancellable.cancel?.();
-		} catch {
-			// Ignore cancellation failures.
-		}
-		return;
-	}
-	const reader = body.getReader();
+/** Confirm completion with upstream's bounded, CR/LF-aware framing. */
+async function drainWarmStream(response: Response, signal: AbortSignal): Promise<boolean> {
+	if (!response.body) return false;
+	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
-	// The only retained state is the last *incomplete* frame: complete frames
-	// are inspected and dropped, so the buffer cannot grow with stream length.
 	let pending = "";
 	let swallowLeadingLf = false;
 	let drainedBytes = 0;
 	try {
 		for (;;) {
+			signal.throwIfAborted();
 			const { done, value } = await reader.read();
-			if (done) break;
-			if (value) {
-				drainedBytes += value.byteLength;
-				const normalized = normalizeSseChunk(
-					decoder.decode(value, { stream: true }),
-					swallowLeadingLf,
-				);
-				swallowLeadingLf = normalized.swallowLeadingLf;
-				pending += normalized.text;
-				const { frames, rest } = splitSseFrames(pending);
-				pending = rest;
-				let terminal = false;
-				for (const frame of frames) {
-					if (isTerminalSseFrame(frame)) {
-						terminal = true;
-						break;
-					}
-				}
-				if (terminal || signal.aborted) break;
-				// The repo's regular SSE reader bounds accumulation at
-				// MAX_SSE_SIZE; a stream that never emits a recognized terminal
-				// frame is cancelled there too, so retained state and scan work
-				// stay bounded even for hostile upstreams.
-				if (drainedBytes >= MAX_SSE_SIZE) break;
+			signal.throwIfAborted();
+			if (done) return isCompletedWarmResponse(parseErrorBody(pending + decoder.decode()));
+			drainedBytes += value.byteLength;
+			if (drainedBytes > MAX_SSE_SIZE) return false;
+			const normalized = normalizeSseChunk(decoder.decode(value, { stream: true }), swallowLeadingLf);
+			swallowLeadingLf = normalized.swallowLeadingLf;
+			const { frames, rest } = splitSseFrames(pending + normalized.text);
+			pending = rest;
+			for (const frame of frames) {
+				const data = sseFrameData(frame)?.trim();
+				if (data === "[DONE]") return false;
+				if (data === undefined) continue;
+				const result = processSsePayload(data);
+				if (result?.kind === "error") return false;
+				if (result?.kind === "response") return isCompletedWarmResponse(result.response);
 			}
+			if (drainedBytes === MAX_SSE_SIZE) return false;
 		}
-	} catch {
-		// Timeout-abort or transport failure mid-drain: the upstream already
-		// accepted the request and generation was in flight, so the window is
-		// at least starting. Keep the "2xx = opened" contract.
 	} finally {
-		try {
-			reader.releaseLock();
-		} catch {
-			// The lock is already released if the stream errored or closed.
-		}
-	}
-	// Release any unread remainder so the socket is returned promptly.
-	try {
-		await body.cancel();
-	} catch {
-		// Ignore cancellation failures.
+		reader.releaseLock();
+		void response.body.cancel().catch(() => {});
 	}
 }
 
 /**
  * Outcome of a warm request.
- * - `opened`: the request started/confirmed the usage window (2xx, or a 429
+ * - `opened`: the request started/confirmed the usage window (a completed response, or a 429
  *   whose reason is a transient token/concurrency limit — the window is ticking).
  * - `exhausted`: a 429 whose reason is quota/usage-limit — the account's window
  *   is already spent, so warming it is meaningless. Reported distinctly so the
@@ -417,12 +318,10 @@ async function attemptWarm(
 		});
 
 		if (response.ok) {
-			// Drain the SSE stream to its terminal event so the upstream bills
-			// the request and the rolling window actually starts. Cancelling
-			// the body on the first byte bills zero tokens and leaves a
-			// never-opened window still `notStarted` on GET /wham/usage.
-			// Bounded by the same timeout as the POST (see drainWarmStream).
-			await drainWarmStream(response, controller.signal);
+			// HTTP 200 only confirms stream acceptance.
+			if (!await drainWarmStream(response, controller.signal)) {
+				throw new Error("Warm request failed: no completed response received");
+			}
 			return { kind: "opened" };
 		}
 
@@ -482,7 +381,7 @@ async function attemptWarm(
  * Send a warm request to open the account's usage window.
  *
  * Resolves with `{ status: "opened" }` when the upstream started/confirmed the
- * window (2xx, or a non-quota 429 meaning the window is already active), or
+ * window (a completed response, or a non-quota 429 meaning the window is already active), or
  * `{ status: "exhausted" }` for a quota/usage-limit 429 (window already spent).
  * Any other non-2xx, or a network/timeout error, throws so the caller records
  * the account as failed.
