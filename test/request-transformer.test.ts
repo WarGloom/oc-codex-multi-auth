@@ -899,6 +899,17 @@ describe('Request Transformer Module', () => {
 				expect(result.prompt_cache_key).toBeUndefined();
 			});
 
+			it('keeps codex instructions exactly as served when model identity is off', async () => {
+				const body: RequestBody = { model: 'gpt-6.1-terra', input: [] };
+				const withIdentity = await transformRequestBody(body, codexInstructions);
+				const without = await transformRequestBody(
+					{ model: 'gpt-6.1-terra', input: [] }, codexInstructions,
+					undefined, true, false, 'hybrid', 30, false,
+				);
+				expect(withIdentity.instructions).toContain('backend as gpt-6.1-terra');
+				expect(without.instructions).toBe(codexInstructions);
+			});
+
 		it('should set required Codex fields', async () => {
 			const body: RequestBody = {
 				model: 'gpt-5',

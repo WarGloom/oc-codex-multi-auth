@@ -1267,6 +1267,7 @@ export async function transformRequestBody(
 	fastSession = false,
 	fastSessionStrategy: FastSessionStrategy = "hybrid",
 	fastSessionMaxInputItems = 30,
+	injectModelIdentity = true,
 ): Promise<RequestBody> {
 	const originalModel = body.model;
 	const normalizedModel = normalizeModel(body.model);
@@ -1321,10 +1322,9 @@ export async function transformRequestBody(
 	const transformedInstructions = shouldApplyFastSessionTuning
 		? compactInstructionsForFastSession(codexInstructions, isTrivialTurn)
 		: codexInstructions;
-	body.instructions = ensureInstructionIdentity(
-		transformedInstructions,
-		normalizedModel,
-	);
+	body.instructions = injectModelIdentity
+		? ensureInstructionIdentity(transformedInstructions, normalizedModel)
+		: transformedInstructions;
 
 	// Prompt caching relies on the host providing a stable prompt_cache_key
 	// (OpenCode passes its session identifier). We no longer synthesize one here.
