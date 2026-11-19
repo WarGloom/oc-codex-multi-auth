@@ -5503,11 +5503,11 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 				const response = await prompt(sdk);
 				const body: unknown = await response.json();
 
-				expect(response.status).toBe(429);
+				expect(response.status).toBe(503);
 				expect(response.headers.get("retry-after")).toBe("6");
 				expect(response.headers.get("retry-after-ms")).toBe("5001");
 				expect(body).toMatchObject({ error: {
-					code: "all_accounts_rate_limited",
+					code: "accounts_temporarily_unavailable",
 					message: expect.stringContaining("Account exclusions: #1=quota-exhausted,unknown; #2=rate-limited; #3=cooldown:network-error; #4=token-bucket-empty."),
 				} });
 				expect(JSON.stringify(body)).not.toContain("FAKE_PRIVATE");
@@ -5818,11 +5818,11 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 
 	it.each([
 		{ strict: true, wait: 5001, seconds: "6", code: "strict_pool_unavailable" },
-		{ strict: false, wait: 5001, seconds: "6", code: "all_accounts_rate_limited" },
+		{ strict: false, wait: 5001, seconds: "6", code: "accounts_temporarily_unavailable" },
 		{ strict: true, wait: 1, seconds: "1", code: "strict_pool_unavailable" },
-		{ strict: false, wait: 1, seconds: "1", code: "all_accounts_rate_limited" },
+		{ strict: false, wait: 1, seconds: "1", code: "accounts_temporarily_unavailable" },
 		{ strict: true, wait: 30_000, seconds: "30", code: "strict_pool_unavailable" },
-		{ strict: false, wait: 30_000, seconds: "30", code: "all_accounts_rate_limited" },
+		{ strict: false, wait: 30_000, seconds: "30", code: "accounts_temporarily_unavailable" },
 	])("returns retry headers when a pool is cooling down ($strict, $wait ms)", async ({ strict, wait, seconds, code }) => {
 		const config = await import("../lib/config.js");
 		const { AccountManager } = await import("../lib/accounts.js");
@@ -5838,7 +5838,7 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		const response = await sdk.fetch("https://api.openai.com/v1/chat", {
 			method: "POST", body: JSON.stringify({ model: "gpt-5.1" }),
 		});
-		expect(response.status).toBe(429);
+		expect(response.status).toBe(503);
 		expect(response.headers.get("retry-after")).toBe(seconds);
 		expect(response.headers.get("retry-after-ms")).toBe(String(wait));
 		expect(await response.json()).toMatchObject({ error: { code } });
@@ -5859,10 +5859,10 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		const response = await sdk.fetch("https://api.openai.com/v1/chat", {
 			method: "POST", body: JSON.stringify({ model: "gpt-5.1" }),
 		});
-		expect(response.status).toBe(429);
+		expect(response.status).toBe(503);
 		expect(response.headers.get("retry-after")).toBeNull();
 		expect(response.headers.get("retry-after-ms")).toBeNull();
-		expect(await response.json()).toMatchObject({ error: { code: strict ? "strict_pool_unavailable" : "all_accounts_rate_limited" } });
+		expect(await response.json()).toMatchObject({ error: { code: strict ? "strict_pool_unavailable" : "accounts_temporarily_unavailable" } });
 	});
 
 	it("does not record TUI quota cache from a non-authoritative error response", async () => {
