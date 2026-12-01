@@ -400,6 +400,7 @@ describe("OpenAIAuthPlugin rate-limit retry", () => {
 		expect(response.status).toBe(status);
 		expect(body.error.code).toBe(code);
 		expect(body.error.type).toBe(type);
+		expect(body.error.retry_after).toBe(type ? (waitMs ?? 0) / 1000 : undefined);
 		expect(body.error.message).toContain(detail);
 		if (!mixed) expect(body.error.message).toContain("1 configured account(s) are disabled");
 		expect(body.error.message).not.toContain("All 2 account(s) are rate-limited");
