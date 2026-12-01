@@ -1259,7 +1259,7 @@ describe("OpenAIOAuthPlugin", () => {
 			const accountsModule = await import("../lib/accounts.js");
 			vi.spyOn(accountsModule.AccountManager, "loadFromDisk").mockResolvedValue({
 				getAccountCount: () => 0,
-				getSelectionExplainability: () => null,
+				getSelectionExplainability: () => [],
 				getCurrentOrNextForFamilyHybrid: () => null,
 				getAccountForStrategy: () => null,
 				getMinWaitTimeForFamily: () => 0,
@@ -8283,7 +8283,7 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 			expect(body).toEqual({
 				error: {
 					code: "all_accounts_failed",
-					message: `All 1 account(s) failed (server errors or auth issues). Check account health with \`codex-health\`. Request logs live in ${LOG_DIR} (enable with ENABLE_PLUGIN_REQUEST_LOGGING=1).`,
+					message: `Account exclusions: #1=already-attempted. All 1 account(s) failed (server errors or auth issues). Check account health with \`codex-health\`. Request logs live in ${LOG_DIR} (enable with ENABLE_PLUGIN_REQUEST_LOGGING=1).`,
 				},
 			});
 		});
