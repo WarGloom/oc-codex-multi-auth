@@ -38,6 +38,8 @@ export const PluginConfigSchema = z.object({
 	fastSessionStrategy: z.enum(["hybrid", "always"]).optional(),
 	rotationStrategy: z.enum(["hybrid", "sticky", "round-robin", "custom"]).optional(),
 	spendCredits: z.boolean().optional(),
+	spendCreditsModels: z.array(z.string().trim().min(1)).optional()
+		.transform((models): string[] | undefined | null => models).catch(null).optional(),
 	customRotation: z.object({
 		module: z.string().refine((path) => isAbsolute(path) && path.endsWith(".mjs"), "Expected an absolute .mjs path"),
 	}).optional(),
