@@ -7360,7 +7360,8 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		["upstream quota", { quotaExhaustedUntil: 1000 }, 429],
 		["mixed upstream and local", { rateLimitedUntil: 1000 }, 503],
 		["all disabled", {}, 503],
-	])("classifies strict-pool %s using only enabled pooled accounts", async (reason, block, status) => {
+		["long upstream quota", { quotaExhaustedUntil: 1000 }, 429, 4 * 60 * 60 * 1000, "insufficient_quota"],
+	])("classifies strict-pool %s using only enabled pooled accounts", async (reason, block, status, waitMs = 1000, type?: string) => {
 		globalThis.fetch = vi.fn();
 		const mixed = reason === "mixed upstream and local";
 		const enabled = reason !== "all disabled";
@@ -7373,7 +7374,7 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		]);
 		vi.mocked(configModule.getModelAccountPool).mockReturnValue(["acc-1", "acc-2"]);
 		vi.mocked(configModule.getModelAccountPoolMode).mockReturnValue("strict");
-		vi.spyOn(AccountManager.prototype, "getMinWaitTimeForFamily").mockReturnValue(1000);
+		vi.spyOn(AccountManager.prototype, "getMinWaitTimeForFamily").mockReturnValue(waitMs);
 		vi.spyOn(AccountManager.prototype, "getSelectionExplainability").mockReturnValue([
 			{ index: 0, enabled, isCurrentForFamily: true, eligible: false,
 				reasons: [], healthScore: 100, tokensAvailable: 50, lastUsed: 0, ...block },
@@ -7385,7 +7386,9 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		const { sdk } = await setupPlugin();
 		const response = await requestGpt54Pro(sdk);
 		expect(response.status).toBe(status);
-		expect(await response.json()).toMatchObject({ error: { code: "strict_pool_unavailable" } });
+		const body = await response.json();
+		expect(body).toMatchObject({ error: { code: "strict_pool_unavailable" } });
+		expect(body.error.type).toBe(type);
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 

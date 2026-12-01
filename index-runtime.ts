@@ -320,6 +320,23 @@ const TUI_SESSION_HEADER = "x-oc-codex-tui-session";
 const MAX_ADVERTISED_RETRY_AFTER_MS = 30_000;
 
 /**
+ * Marks a pool-generated 429 with OpenAI's `insufficient_quota` error type when every
+ * enabled account in scope has spent its plan quota and the earliest reset is beyond
+ * the advertised retry window. Hosts classify that type as quota exhaustion and switch
+ * models at once; a short wait keeps its Retry-After and its same-model retry.
+ */
+function quotaExhaustionErrorType(
+	entries: ReadonlyArray<{ quotaExhaustedUntil?: number }>,
+	waitMs: number,
+): { type?: "insufficient_quota" } {
+	return entries.length > 0 &&
+		waitMs > MAX_ADVERTISED_RETRY_AFTER_MS &&
+		entries.every((entry) => entry.quotaExhaustedUntil !== undefined)
+		? { type: "insufficient_quota" }
+		: {};
+}
+
+/**
  * IPv6 loopback literal. WHATWG URL parsing compresses every equivalent
  * spelling (`0:0:0:0:0:0:0:1` -> `::1`), so only the canonical form is listed.
  */
@@ -4968,6 +4985,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 								JSON.stringify({
 									error: {
 										code: "strict_pool_unavailable",
+										...quotaExhaustionErrorType(enabledPoolSelection, poolWaitMs),
 										message,
 									},
 								}),
@@ -5202,7 +5220,11 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 												: "account-failure";
 								return new Response(
 									JSON.stringify({
-										error: { code, message: `${message} ${REQUEST_LOG_HINT}` },
+										error: {
+											code,
+											...quotaExhaustionErrorType(enabledSelection, waitMs),
+											message: `${message} ${REQUEST_LOG_HINT}`,
+										},
 									}),
 									{
 										status: waitMs > 0 && upstreamBlocked && !allDisabled ? 429 : 503,
