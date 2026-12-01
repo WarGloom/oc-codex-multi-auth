@@ -273,6 +273,7 @@ Format: `field | env override | type | default | bounds | meaning`.
 | `rotationStrategy` | `CODEX_AUTH_ROTATION_STRATEGY` | `hybrid` \| `sticky` \| `round-robin` \| `custom` | `hybrid` | — | `hybrid`: stay while healthy, else score-select (health + tokens + freshness); `sticky`: drain the current account first, then the lowest-indexed available — staggers weekly-quota cooldowns; `round-robin`: advance in order every selection; `custom`: trusted JavaScript policy |
 | `customRotation.module` | — | absolute `.mjs` path | unset | — | trusted policy module; see [custom rotation](custom-rotation.md) for permissions, observations and offline validation |
 | `spendCredits` | `CODEX_AUTH_SPEND_CREDITS` | boolean | `false` | — | once no account entitled to the requested model has plan quota left, serve from an account that still holds Codex credits instead of waiting for a reset; see [Spending Codex credits](#spending-codex-credits) |
+| `spendCreditsModels` | (file only) | string[] | unset | non-empty strings | restrict credit spending to these model pool keys when `spendCredits` is on; see [Spending Codex credits](#spending-codex-credits) |
 | `modelAccountPools` | (file only) | object: model → account-id array | `{}` | keys/values non-empty strings | pin an effective model to stable account or Business-seat identities; matched case-insensitively after model normalization |
 | `modelAccountPoolModes` | (file only) | object: model → `preferred` \| `strict` | `{}` (all `preferred`) | — | `preferred` falls back to the general pool when the mapping has no selectable account; `strict` never leaves its list and fails with `strict_pool_unavailable` |
 | `perProjectAccounts` | `CODEX_AUTH_PER_PROJECT_ACCOUNTS` | boolean | `false` | — | `true`: each project gets its own pool under `~/.opencode/projects/<project-key>/`; `false`: the global `~/.opencode/` pool. Toggling switches scope live (in-flight requests drain first) but does **not** migrate or delete the other scope's accounts, flagged, or backup files — copy or remove them yourself |
@@ -474,9 +475,18 @@ instead of waiting:
   Plan quota used up on every account. Spending Codex credits on account 3 (62,500 left).
   ```
 
+Set `spendCreditsModels` to a non-empty list of model keys to limit credit
+spending. Use the same keys as `modelAccountPools`: the plugin matches the
+effective model key exactly after trimming whitespace and ignoring case.
+For example, `["gpt-6-sol-daybreak", "gpt-daybreak-blue-latest"]` allows those
+keys but not standard `gpt-6-sol`. If the list is absent or empty, all models
+remain eligible. An invalid list disables credit spending. The list has no
+effect when `spendCredits` is off.
+
 When every account is out of plan quota, the error and the waiting countdown
-name the accounts that still hold credits, and with the setting off they say
-how to turn it on:
+name the accounts that still hold credits. With the master switch off, they say
+how to turn it on. With the switch on, models excluded by the list get no credit
+hint. For example, with the master switch off:
 
 ```text
 All 3 account(s) are rate-limited. Try again in 2d 4h or add another account with `opencode auth login`. Codex credits are still available on account 3 (62,500 credits). Set `"spendCredits": true` in ~/.opencode/openai-codex-auth-config.json (or CODEX_AUTH_SPEND_CREDITS=1) to use them once plan quota runs out.

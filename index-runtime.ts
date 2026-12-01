@@ -95,6 +95,7 @@ import {
 	getPidOffsetEnabled,
 	getRotationStrategy,
 	getSpendCredits,
+	isCreditSpendingModelAllowed,
 	getModelAccountPool,
 	getModelAccountPoolMode,
 	getFetchTimeoutMs,
@@ -2804,7 +2805,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 							const emptyResponseRetryDelayMs = getEmptyResponseRetryDelayMs(pluginConfig);
 							const pidOffsetEnabled = getPidOffsetEnabled(pluginConfig);
 							const rotationStrategy = getRotationStrategy(pluginConfig);
-							const spendCreditsEnabled = getSpendCredits(pluginConfig);
+							const spendCredits = getSpendCredits(pluginConfig);
 							const effectiveUserConfig = fastSessionEnabled ? applyFastSessionDefaults(userConfig) : userConfig;
 							let accountManager = cachedAccountManager;
 
@@ -3276,6 +3277,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						// Daybreak traffic keys pools and entitlements as `<model>-daybreak`,
 						// so a Daybreak pool never restricts the model's standard traffic.
 						const poolModel = getCyberAccessPoolKey(model, requestedCyberAccessProgram);
+						const spendCreditsEnabled = spendCredits && isCreditSpendingModelAllowed(pluginConfig, poolModel);
 						const preferredAccountIds = getModelAccountPool(pluginConfig, poolModel);
 						const accountPoolMode = getModelAccountPoolMode(pluginConfig, poolModel);
 						const strictAccountPool =
@@ -3414,6 +3416,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						// poll, `codex-limits`), never by reading them here: a message must
 						// not cost a request or rotate a refresh token.
 						const describeCreditsWhenOutOfQuota = (): string => {
+							if (spendCredits && !spendCreditsEnabled) return "";
 							const explainability = accountManager.getSelectionExplainability(modelFamily, model);
 							const accounts: CreditsAccountSummary[] = [];
 							let exhausted = 0;

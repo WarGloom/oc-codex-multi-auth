@@ -146,7 +146,8 @@ vi.mock("../lib/cli.js", () => ({
 // production returns for an empty PluginConfig with no env overrides, and the
 // config-aware getters keep the real `config.field ?? default` shape so a test
 // can still steer behavior through the loadPluginConfig mock.
-vi.mock("../lib/config.js", () => ({
+vi.mock("../lib/config.js", async (importOriginal) => ({
+	isCreditSpendingModelAllowed: (await importOriginal<typeof import("../lib/config.js")>()).isCreditSpendingModelAllowed,
 	getCodexMode: () => true,
 	getRequestTransformMode: () => "native",
 	getInjectModelIdentity: () => true,
@@ -5577,6 +5578,42 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 				expect(transport).toHaveBeenCalledTimes(1);
 				expect(manager.consumeToken).toHaveBeenCalledWith(manager.accounts[0], "gpt-5.1", "gpt-5.1");
 			});
+		});
+
+		it.each([
+			{ name: "absent list", models: undefined, model: "gpt-5.1", daybreak: false, enabled: true, paid: true },
+			{ name: "empty list", models: [], model: "gpt-5.1", daybreak: false, enabled: true, paid: true },
+			{ name: "listed model", models: [" GPT-5.1 "], model: "gpt-5.1", daybreak: false, enabled: true, paid: true },
+			{ name: "unlisted model", models: ["gpt-5.2"], model: "gpt-5.1", daybreak: false, enabled: true, paid: false },
+			{ name: "listed Daybreak pool key", models: ["gpt-6-sol-daybreak"], model: "gpt-6-sol", daybreak: true, enabled: true, paid: true },
+			{ name: "standard request with only Daybreak listed", models: ["gpt-6-sol-daybreak"], model: "gpt-6-sol", daybreak: false, enabled: true, paid: false },
+			{ name: "master switch off", models: ["gpt-5.1"], model: "gpt-5.1", daybreak: false, enabled: false, paid: false },
+		])("scopes credit spending: $name", async ({ models, model, daybreak, enabled, paid }) => {
+			const config = await import("../lib/config.js");
+			vi.mocked(config.loadPluginConfig).mockReturnValue({
+				retryAllAccountsRateLimited: false,
+				...(models === undefined ? {} : { spendCreditsModels: models }),
+			});
+			const helpers = await import("../lib/request/fetch-helpers.js");
+			vi.mocked(helpers.transformRequestForCodex).mockImplementationOnce(async (init) => ({
+				updatedInit: init ?? {}, body: { model },
+				...(daybreak ? { requestedCyberAccessProgram: "daybreak_blue" as const } : {}),
+			}));
+			const fetchRoute = routeFetch([], () => new Response(JSON.stringify({
+				access_programs: { cyber: "daybreak_blue" },
+			})));
+			const { sdk, manager } = await withSpendCredits(enabled, [exhausted("FAKE@example.test", "FAKE")]);
+			const account = manager.accounts[0];
+			if (!account) throw new TypeError("Missing fixture account");
+			const { creditsLedger, getCreditsAccountKey } = await import("../lib/codex-credits.js");
+			creditsLedger.record(getCreditsAccountKey(account), { hasCredits: true, unlimited: false, balance: 10 });
+
+			const response = await prompt(sdk);
+
+			expect(response.status).toBe(paid ? 200 : 429);
+			expect(fetchRoute.responseCalls()).toBe(paid ? 1 : 0);
+			expect(fetchRoute.usageReads()).toBe(0);
+			if (!paid && enabled) expect(await response.text()).not.toContain('"spendCredits": true');
 		});
 
 		it("keeps credits unspent by default, and says where they are and how to use them", async () => {

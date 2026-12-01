@@ -11,6 +11,7 @@ import {
 	getBeginnerSafeMode,
 	getFastSession,
 	getSpendCredits,
+	isCreditSpendingModelAllowed,
 	getFastSessionStrategy,
 	getFastSessionMaxInputItems,
 	getRetryProfile,
@@ -109,6 +110,26 @@ describe('Plugin Configuration', () => {
 	});
 
 	describe('loadPluginConfig', () => {
+		it.each([
+			{ value: undefined, parsed: undefined, allows: true },
+			{ value: [], parsed: [], allows: true },
+			{ value: [' GPT-6-SOL-DAYBREAK '], parsed: ['GPT-6-SOL-DAYBREAK'], allows: true },
+			{ value: ['gpt-6-sol'], parsed: ['gpt-6-sol'], allows: false },
+			{ value: [''], parsed: null, allows: false },
+			{ value: ['  '], parsed: null, allows: false },
+			{ value: ['gpt-6-sol-daybreak', 42], parsed: null, allows: false },
+			{ value: 'gpt-6-sol-daybreak', parsed: null, allows: false },
+		])('loads a credit model list from $value without broadening an invalid restriction', ({ value, parsed, allows }) => {
+			mockExistsSync.mockReturnValue(true);
+			mockReadFileSync.mockReturnValue(JSON.stringify({ spendCredits: true, spendCreditsModels: value }));
+
+			const config = loadPluginConfig();
+
+			expect(config.spendCredits).toBe(true);
+			expect(config.spendCreditsModels).toEqual(parsed);
+			expect(isCreditSpendingModelAllowed(config, 'gpt-6-sol-daybreak')).toBe(allows);
+		});
+
 		it('should return default config when file does not exist', () => {
 			mockExistsSync.mockReturnValue(false);
 
