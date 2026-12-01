@@ -368,9 +368,12 @@ describe("OpenAIAuthPlugin rate-limit retry", () => {
 		["upstream limit", { rateLimitedUntil: 1000 }, 429, "all_accounts_rate_limited", "1 enabled account(s)"],
 		["upstream quota", { quotaExhaustedUntil: 1000 }, 429, "all_accounts_rate_limited", "quota-exhausted"],
 		["mixed upstream and local", { rateLimitedUntil: 1000 }, 503, "accounts_temporarily_unavailable", "local request throttle"],
-	])("classifies %s separately from disabled accounts", async (label, block, status, code, detail) => {
+		["long upstream limit", { rateLimitedUntil: 1000 }, 429, "all_accounts_rate_limited", "1 enabled account(s)", 4 * 60 * 60 * 1000],
+		["long upstream quota", { quotaExhaustedUntil: 1000 }, 429, "all_accounts_rate_limited", "quota-exhausted", 4 * 60 * 60 * 1000, "insufficient_quota"],
+	])("classifies %s separately from disabled accounts", async (label, block, status, code, detail, waitMs?: number, type?: string) => {
 		process.env.CODEX_AUTH_RETRY_ALL_RATE_LIMITED = "0";
 		const { AccountManager } = await import("../lib/accounts.js");
+		if (waitMs !== undefined) vi.spyOn(AccountManager.prototype, "getMinWaitTimeForFamily").mockReturnValue(waitMs);
 		const mixed = label === "mixed upstream and local";
 		const getSnapshot = AccountManager.prototype.getAccountsSnapshot;
 		vi.spyOn(AccountManager.prototype, "getAccountsSnapshot").mockImplementation(function () {
@@ -396,6 +399,7 @@ describe("OpenAIAuthPlugin rate-limit retry", () => {
 		const body = await response.json();
 		expect(response.status).toBe(status);
 		expect(body.error.code).toBe(code);
+		expect(body.error.type).toBe(type);
 		expect(body.error.message).toContain(detail);
 		if (!mixed) expect(body.error.message).toContain("1 configured account(s) are disabled");
 		expect(body.error.message).not.toContain("All 2 account(s) are rate-limited");
