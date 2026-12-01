@@ -324,15 +324,19 @@ const MAX_ADVERTISED_RETRY_AFTER_MS = 30_000;
  * enabled account in scope has spent its plan quota and the earliest reset is beyond
  * the advertised retry window. Hosts classify that type as quota exhaustion and switch
  * models at once; a short wait keeps its Retry-After and its same-model retry.
+ *
+ * The reset rides in the body as `retry_after` (seconds), not in a Retry-After header,
+ * so a host that honours the header cannot sleep until the reset; a fallback layer can
+ * still keep the exhausted model in cooldown until then.
  */
-function quotaExhaustionErrorType(
+function quotaExhaustionErrorFields(
 	entries: ReadonlyArray<{ quotaExhaustedUntil?: number }>,
 	waitMs: number,
-): { type?: "insufficient_quota" } {
+): { type?: "insufficient_quota"; retry_after?: number } {
 	return entries.length > 0 &&
 		waitMs > MAX_ADVERTISED_RETRY_AFTER_MS &&
 		entries.every((entry) => entry.quotaExhaustedUntil !== undefined)
-		? { type: "insufficient_quota" }
+		? { type: "insufficient_quota", retry_after: Math.ceil(waitMs / 1000) }
 		: {};
 }
 
@@ -4985,7 +4989,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 								JSON.stringify({
 									error: {
 										code: "strict_pool_unavailable",
-										...quotaExhaustionErrorType(enabledPoolSelection, poolWaitMs),
+										...quotaExhaustionErrorFields(enabledPoolSelection, poolWaitMs),
 										message,
 									},
 								}),
@@ -5222,7 +5226,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 									JSON.stringify({
 										error: {
 											code,
-											...quotaExhaustionErrorType(enabledSelection, waitMs),
+											...quotaExhaustionErrorFields(enabledSelection, waitMs),
 											message: `${message} ${REQUEST_LOG_HINT}`,
 										},
 									}),

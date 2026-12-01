@@ -7389,6 +7389,7 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		const body = await response.json();
 		expect(body).toMatchObject({ error: { code: "strict_pool_unavailable" } });
 		expect(body.error.type).toBe(type);
+		expect(body.error.retry_after).toBe(type ? waitMs / 1000 : undefined);
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
