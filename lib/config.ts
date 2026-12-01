@@ -966,6 +966,17 @@ export function getSpendCredits(pluginConfig: PluginConfig): boolean {
 	);
 }
 
+export function isCreditSpendingModelAllowed(
+	pluginConfig: PluginConfig,
+	model?: string | null,
+): boolean {
+	const models = pluginConfig.spendCreditsModels;
+	if (models === null) return false;
+	if (!models?.length) return true;
+	const key = model?.trim().toLowerCase();
+	return Boolean(key) && models.some((candidate) => candidate.trim().toLowerCase() === key);
+}
+
 export function getBeginnerSafeMode(pluginConfig: PluginConfig): boolean {
 	return resolveBooleanSetting(
 		"CODEX_AUTH_BEGINNER_SAFE_MODE",
