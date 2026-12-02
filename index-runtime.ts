@@ -3224,6 +3224,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 							// custom chain is cyclic. See MAX_QUOTA_FALLBACK_SWITCHES.
 							let quotaFallbackSwitches = 0;
 							let strictRefillRetry = false;
+							const daybreakDenialsBeforeRefill = new Set<string>();
 
 							accountTraversal: while (true) {
 						if (cachedAccountManager && cachedAccountManager !== accountManager) {
@@ -3310,6 +3311,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						};
 						const isKnownUnsupported = (candidate: ManagedAccount): boolean =>
 							unsupportedAccountKeys.has(getAccountDiagnosticsKey(candidate)) ||
+							daybreakDenialsBeforeRefill.has(getAccountDiagnosticsKey(candidate)) ||
 							modelEntitlements.isUnsupported(getCreditsAccountKey(candidate), poolModel);
 						daybreakUnsupportedAccountIndices.clear();
 						if (daybreakRequested) {
@@ -3329,17 +3331,21 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 							}
 						}
 
-						const hasSupportedAlternativeCandidate = (current: ManagedAccount): boolean =>
+						const hasSupportedAlternativeCandidate = (
+							current: ManagedAccount,
+							eligibility: readonly AccountSelectionExplainability[],
+						): boolean =>
 							accountManager.getAccountsSnapshot().some((candidate) =>
 								candidate.index !== current.index &&
 								!attempted.has(candidate.index) &&
 								(!strictAccountPool || isPoolMember(candidate.index)) &&
+								eligibility.some((entry) => entry.index === candidate.index && entry.eligible) &&
 								!isKnownUnsupported(candidate),
 							);
 						if (strictAccountPool && strictRefillRetry) {
 							for (const candidate of accountManager.getAccountsSnapshot()) {
 								if (daybreakRequested
-									? daybreakUnsupportedAccountIndices.has(candidate.index)
+									? daybreakDenialsBeforeRefill.has(getAccountDiagnosticsKey(candidate))
 									: isKnownUnsupported(candidate)) attempted.add(candidate.index);
 							}
 						}
@@ -3465,6 +3471,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						};
 
 			let selectionExclusions: readonly AccountExclusion[] = [];
+			let deferredDaybreakAccounts = daybreakRequested ? new Set<number>() : undefined;
 			while (true) {
 				const selectionExplainability = accountManager.getSelectionExplainability(
 					modelFamily,
@@ -3489,12 +3496,15 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 				};
 				const accountStorageScope = getStoragePath();
 				const selectionManager: AccountManager | null = cachedAccountManager;
+				const excludedIndices = deferredDaybreakAccounts?.size
+					? new Set([...attempted, ...deferredDaybreakAccounts])
+					: attempted;
 				const selected = rotationStrategy === "custom"
 					? await selectCustomAccount({
 						candidates: (request) => accountManager.getCustomCandidates(request),
 						accept: (candidate, request) => accountManager.acceptCustomCandidate(candidate, request),
 						current: (family) => accountManager.getCurrentAccountForFamily(family),
-					}, { family: modelFamily, model, preferredAccountIds, poolMode: accountPoolMode, excludedIndices: attempted }, {
+					}, { family: modelFamily, model, preferredAccountIds, poolMode: accountPoolMode, excludedIndices }, {
 						module: pluginConfig.customRotation?.module,
 						observations: rotationMonitor.observations,
 						scope: accountStorageScope,
@@ -3509,7 +3519,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 					{ pidOffsetEnabled },
 					preferredAccountIds,
 					accountPoolMode,
-					attempted,
+					excludedIndices,
 				);
 				// A watcher or tool may replace the manager while the policy child runs.
 				// Restart against the live pool before serving or considering paid credits.
@@ -3528,6 +3538,10 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 				}));
 				const selectedIneligible = selected !== null &&
 					currentExplainability.some((entry) => entry.index === selected.index && !entry.eligible);
+				if (excludedIndices !== attempted && (!selected || selectedIneligible)) {
+					deferredDaybreakAccounts = undefined;
+					continue;
+				}
 				// `spendCredits`: once no entitled account has plan quota left, an
 				// account held back only by its spent window serves on its credits.
 				const creditsChoice =
@@ -3545,11 +3559,11 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 					break;
 				}
 				if (
-					daybreakRequested &&
+					deferredDaybreakAccounts &&
 					isKnownUnsupported(account) &&
-					hasSupportedAlternativeCandidate(account)
+					hasSupportedAlternativeCandidate(account, currentExplainability)
 				) {
-					attempted.add(account.index);
+					deferredDaybreakAccounts.add(account.index);
 					continue;
 				}
 							attempted.add(account.index);
@@ -4896,6 +4910,9 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 								await sleepWithCountdown(bucketWaitMs, "Waiting for strict pool token refill");
 								allRateLimitedRetries++;
 								strictRefillRetry = true;
+								if (daybreakRequested) {
+									for (const key of unsupportedAccountKeys) daybreakDenialsBeforeRefill.add(key);
+								}
 								continue;
 							}
 							const poolWaitMs = recoveryWaitMs;
