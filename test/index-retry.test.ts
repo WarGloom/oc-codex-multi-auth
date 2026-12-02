@@ -208,6 +208,10 @@ vi.mock("../lib/accounts.js", () => {
 			return this.accounts.filter((account) => account !== null);
 		}
 
+		getAccountAt(index: number) {
+			return this.getAccountsSnapshot().find((account) => account.index === index) ?? null;
+		}
+
 		shouldShowAccountToast() {
 			return false;
 		}
@@ -661,6 +665,75 @@ describe("OpenAIAuthPlugin rate-limit retry", () => {
 			const body = await response.json();
 			expect(body.error.code).toBe("access_program_not_enabled");
 			expect(fetchMock).toHaveBeenCalledTimes(2);
+		});
+
+		it.each([
+			"quota-blocked",
+			"downgraded",
+			"downgraded after token refill",
+			"downgraded after a fresh denial and token refill",
+		] as const)("honors the freshness of Daybreak denials when the strict pool alternative is %s", async (alternative) => {
+			transformState.requestedCyberAccessProgram = "daybreak_blue";
+			const config = await import("../lib/config.js");
+			vi.spyOn(config, "getModelAccountPool").mockReturnValue(["account-1", "account-2"]);
+			vi.spyOn(config, "getModelAccountPoolMode").mockReturnValue("strict");
+			const sdk = await loadFetcher();
+			const { AccountManager } = await import("../lib/accounts.js");
+			const [first, second] = (await AccountManager.loadFromDisk()).getAccountsSnapshot();
+			if (!first || !second) throw new TypeError("Missing Daybreak fixture accounts");
+			const select = vi.spyOn(AccountManager.prototype, "getAccountForStrategy").mockReturnValue(null);
+			const fetchMock = vi.mocked(globalThis.fetch);
+			const freshDenial = alternative === "downgraded after a fresh denial and token refill";
+			if (!freshDenial) {
+				select.mockReturnValueOnce(first).mockReturnValueOnce(second);
+				fetchMock.mockResolvedValueOnce(sse("standard")).mockResolvedValueOnce(sse("daybreak_blue"));
+				expect((await sdk.fetch("https://example.com", {})).status).toBe(200);
+				expect(fetchMock).toHaveBeenCalledTimes(2);
+			}
+
+			const eligibility = { enabled: true, isCurrentForFamily: false, healthScore: 100, tokensAvailable: 1, lastUsed: 0 };
+			const refill = alternative === "downgraded after token refill" || freshDenial;
+			const refillMs = 100;
+			const refillsAt = Date.now() + (refill ? refillMs : 0);
+			const firstEligible = () => freshDenial || Date.now() >= refillsAt;
+			const secondEligible = () => alternative !== "quota-blocked" && Date.now() >= refillsAt;
+			if (refill) {
+				const { getTokenTracker } = await import("../lib/rotation.js");
+				vi.spyOn(getTokenTracker(), "msUntilToken").mockReturnValue(refillMs);
+			}
+			vi.spyOn(AccountManager.prototype, "getSelectionExplainability").mockImplementation(() => [
+				{ ...eligibility, index: 0, eligible: firstEligible(), reasons: [firstEligible() ? "eligible" : "quota-exhausted"] },
+				{ ...eligibility, index: 1, eligible: secondEligible(), reasons: [secondEligible() ? "eligible" :
+					refill ? "token-bucket-empty" : "quota-exhausted"] },
+			]);
+			let selected = -1;
+			select.mockImplementation((_strategy, _family, _model, _options, _pool, _mode, excluded) => {
+				const candidate = firstEligible() && !excluded?.has(first.index) ? first :
+					secondEligible() && !excluded?.has(second.index) ? second : null;
+				selected = candidate?.index ?? -1;
+				return candidate;
+			});
+			const sent: number[] = [];
+			fetchMock.mockClear().mockImplementation(async () => {
+				sent.push(selected);
+				return sse(freshDenial || selected === second.index ? "standard" : "daybreak_blue");
+			});
+			const pending = sdk.fetch("https://example.com", {});
+			if (refill) {
+				await vi.advanceTimersByTimeAsync(refillMs - 1);
+				expect(sent).toEqual(freshDenial ? [first.index] : []);
+				await vi.advanceTimersByTimeAsync(1);
+			}
+			const response = await pending;
+			if (freshDenial) {
+				expect({ status: response.status, sent }).toEqual({ status: 403, sent: [first.index, second.index] });
+				return;
+			}
+
+			expect({ status: response.status, sends: fetchMock.mock.calls.length }).toEqual({
+				status: 200, sends: alternative === "quota-blocked" ? 1 : 2,
+			});
+			expect(await response.text()).toContain('"cyber":"daybreak_blue"');
 		});
 
 		it("rotates when the first response disconnects before verification", async () => {
