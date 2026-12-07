@@ -217,7 +217,8 @@ export async function peekServedCyberAccessProgram(
 		cancelAndRelease(reader);
 	};
 	try {
-		while (served === undefined && size < byteLimit) {
+		while (served === undefined && size < MAX_SSE_SIZE) {
+			if (size >= byteLimit && endsAtFrameBoundary(text)) break;
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) throw timeoutError();
 			let result: ReaderReadResult;
@@ -308,6 +309,10 @@ function parseJson(text: string): unknown {
 function isPlainJsonCandidate(text: string): boolean {
 	const trimmed = text.trimStart();
 	return trimmed.startsWith("{") && !trimmed.includes("\ndata:");
+}
+
+function endsAtFrameBoundary(text: string): boolean {
+	return /(\r\n|\n|\r)(\r\n|\n|\r)$/.test(text.slice(-4));
 }
 
 function findServedProgram(text: string, eof: boolean): { served: CyberAccessProgram | null | undefined; terminalError: TerminalStreamError | undefined } {
