@@ -217,6 +217,19 @@ describe("peek of large response frames", () => {
 		description: "x".repeat(1400),
 	}));
 
+	const noiseFrames = Array.from({ length: 600 }, () =>
+		`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "x".repeat(100) })}\n\n`,
+	);
+
+	function framedResponse(frames: string[]): Response {
+		return new Response(new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const frame of frames) controller.enqueue(new TextEncoder().encode(frame));
+				controller.close();
+			},
+		}));
+	}
+
 	function chunkedResponse(body: string, chunkSize: number): Response {
 		const bytes = new TextEncoder().encode(body);
 		return new Response(new ReadableStream<Uint8Array>({
@@ -263,5 +276,24 @@ describe("peek of large response frames", () => {
 		expect(peeked.served).toBeUndefined();
 		expect(pulledBytes).toBeGreaterThanOrEqual(MAX_SSE_SIZE);
 		expect(pulledBytes).toBeLessThan(MAX_SSE_SIZE + 2 * chunk.byteLength);
+	});
+
+	it("reads past many non-response events to a later served program", async () => {
+		const created = `data: ${JSON.stringify({ type: "response.created", response: { access_programs: { cyber: "daybreak_blue" } } })}\n\n`;
+		const rest = `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "ok" })}\n\n`;
+		const body = noiseFrames.join("") + created + rest;
+		expect(body.length).toBeGreaterThan(64 * 1024);
+		const peeked = await peekServedCyberAccessProgram(framedResponse([...noiseFrames, created, rest]));
+		expect(peeked.served).toBe("daybreak_blue");
+		expect(await peeked.response.text()).toBe(body);
+	});
+
+	it("reads past many non-response events to a completed frame without access_programs", async () => {
+		const completed = `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed" } })}\n\n`;
+		const body = noiseFrames.join("") + completed;
+		expect(body.length).toBeGreaterThan(64 * 1024);
+		const peeked = await peekServedCyberAccessProgram(framedResponse([...noiseFrames, completed]));
+		expect(peeked.served).toBeNull();
+		expect(await peeked.response.text()).toBe(body);
 	});
 });
