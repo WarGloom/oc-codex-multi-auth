@@ -12,6 +12,7 @@ import {
 } from "../lib/request/fetch-helpers.js";
 import { normalizeModel } from "../lib/request/request-transformer.js";
 import { getModelAccountPool, getModelAccountPoolMode } from "../lib/config.js";
+import { MAX_SSE_SIZE } from "../lib/request/response-handler.js";
 import type { PluginConfig } from "../lib/types.js";
 
 afterEach(() => {
@@ -206,5 +207,61 @@ describe("Daybreak pools and errors", () => {
 			`data: ${JSON.stringify({ type: "response.created", response: { access_programs: null } })}\n\n`,
 		));
 		expect(peeked.served).toBeNull();
+	});
+});
+
+describe("peek of large response frames", () => {
+	const largeTools = Array.from({ length: 60 }, (_, index) => ({
+		type: "function",
+		name: `tool_${index}`,
+		description: "x".repeat(1400),
+	}));
+
+	function chunkedResponse(body: string, chunkSize: number): Response {
+		const bytes = new TextEncoder().encode(body);
+		return new Response(new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+					controller.enqueue(bytes.subarray(offset, offset + chunkSize));
+				}
+				controller.close();
+			},
+		}));
+	}
+
+	it("reads a response.created frame past the peek window before deciding", async () => {
+		const created = `data: ${JSON.stringify({
+			type: "response.created",
+			response: { access_programs: { cyber: "daybreak_blue" }, tools: largeTools },
+		})}\n\n`;
+		const rest = `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "ok" })}\n\n`;
+		expect(created.length).toBeGreaterThan(64 * 1024);
+		const peeked = await peekServedCyberAccessProgram(chunkedResponse(created + rest, 4096));
+		expect(peeked.served).toBe("daybreak_blue");
+		expect(await peeked.response.text()).toBe(created + rest);
+	});
+
+	it("reads a large response.created frame without access_programs to response.completed", async () => {
+		const created = `data: ${JSON.stringify({ type: "response.created", response: { tools: largeTools } })}\n\n`;
+		const completed = `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed" } })}\n\n`;
+		expect(created.length).toBeGreaterThan(64 * 1024);
+		const peeked = await peekServedCyberAccessProgram(chunkedResponse(created + completed, 4096));
+		expect(peeked.served).toBeNull();
+		expect(await peeked.response.text()).toBe(created + completed);
+	});
+
+	it("stops at the hard cap on a stream with no frame boundary", async () => {
+		const chunk = new TextEncoder().encode("x".repeat(256 * 1024));
+		let pulledBytes = 0;
+		const endless = new Response(new ReadableStream<Uint8Array>({
+			pull(controller) {
+				pulledBytes += chunk.byteLength;
+				controller.enqueue(chunk);
+			},
+		}));
+		const peeked = await peekServedCyberAccessProgram(endless);
+		expect(peeked.served).toBeUndefined();
+		expect(pulledBytes).toBeGreaterThanOrEqual(MAX_SSE_SIZE);
+		expect(pulledBytes).toBeLessThan(MAX_SSE_SIZE + 2 * chunk.byteLength);
 	});
 });
