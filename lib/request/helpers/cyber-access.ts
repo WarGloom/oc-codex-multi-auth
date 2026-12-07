@@ -111,8 +111,6 @@ export function isRetryableTerminalStreamError(error: {
 		(error.code === "server_error" && error.type === "server_error");
 }
 
-const MAX_PEEK_BYTES = 64 * 1024;
-
 type TerminalStreamError = Extract<ParsedSseResult, { kind: "error" }>["error"];
 
 type ReaderReadResult = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>;
@@ -194,9 +192,8 @@ export async function peekServedCyberAccessProgram(
 	const reader = response.body.getReader();
 	const chunks: Uint8Array[] = [];
 	const decoder = new TextDecoder();
-	let text = "";
+	let pending = "";
 	let size = 0;
-	let byteLimit = MAX_PEEK_BYTES;
 	let served: CyberAccessProgram | null | undefined;
 	let terminalError: TerminalStreamError | undefined;
 	let done = false;
@@ -218,7 +215,6 @@ export async function peekServedCyberAccessProgram(
 	};
 	try {
 		while (served === undefined && size < MAX_SSE_SIZE) {
-			if (size >= byteLimit && endsAtFrameBoundary(text)) break;
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) throw timeoutError();
 			let result: ReaderReadResult;
@@ -234,26 +230,26 @@ export async function peekServedCyberAccessProgram(
 			}
 			if (result.done) {
 				done = true;
-				text += decoder.decode();
+				pending += decoder.decode();
 				break;
 			}
 			chunks.push(result.value);
 			size += result.value.byteLength;
-			text += decoder.decode(result.value, { stream: true });
-			if (byteLimit === MAX_PEEK_BYTES && size >= MAX_PEEK_BYTES && isPlainJsonCandidate(text)) {
-				byteLimit = MAX_SSE_SIZE;
-			}
-			const scan = findServedProgram(text, false);
+			const decoded = decoder.decode(result.value, { stream: true });
+			pending += decoded;
+			if (!/[\r\n]/.test(decoded)) continue;
+			const scan = findServedProgram(pending, false);
 			served = scan.served;
 			terminalError = scan.terminalError;
 			if (terminalError) break;
+			pending = undecidedTail(pending);
 		}
 	} catch (error) {
 		discardReader();
 		throw error;
 	}
 	if (served === undefined && terminalError === undefined && done) {
-		const scan = findServedProgram(text, true);
+		const scan = findServedProgram(pending, true);
 		served = scan.served;
 		terminalError = scan.terminalError;
 	}
@@ -311,8 +307,14 @@ function isPlainJsonCandidate(text: string): boolean {
 	return trimmed.startsWith("{") && !trimmed.includes("\ndata:");
 }
 
-function endsAtFrameBoundary(text: string): boolean {
-	return /(\r\n|\n|\r)(\r\n|\n|\r)$/.test(text.slice(-4));
+const FRAME_END_PATTERN = /(?:\r\n|\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)/g;
+
+// Plain JSON stays whole: its verdict needs the full body.
+function undecidedTail(text: string): string {
+	if (isPlainJsonCandidate(text)) return text;
+	let end = 0;
+	for (const match of text.matchAll(FRAME_END_PATTERN)) end = match.index + match[0].length;
+	return text.slice(end);
 }
 
 function findServedProgram(text: string, eof: boolean): { served: CyberAccessProgram | null | undefined; terminalError: TerminalStreamError | undefined } {
