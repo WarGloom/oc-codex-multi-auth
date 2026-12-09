@@ -13,6 +13,7 @@ import {
 	parseUsageCreditsBalance,
 	planCreditsFallback,
 	getCreditsRecoveryWait,
+	getCreditsRefusalWait,
 	type CreditsBalance,
 } from "../lib/codex-credits.js";
 import {
@@ -288,6 +289,27 @@ describe("funded credit recovery", () => {
 		{ ...account, reasons: ["quota-exhausted", "unknown"] },
 	])("does not invent a recoverable gate from incomplete or auth-blocked state", (blocked) => {
 		expect(getCreditsRecoveryWait([blocked], options, now)).toBe(0);
+	});
+});
+
+describe("credit refusal recovery", () => {
+	const seat = {
+		index: 0, enabled: true, eligible: false, isCurrentForFamily: true,
+		reasons: ["quota-exhausted"], healthScore: 100, tokensAvailable: 50, lastUsed: 1,
+	};
+	const scope = { inPool: () => true, unsupported: () => false, balance: () => balance(10) };
+
+	it("reports the soonest refusal end of a funded account", () => {
+		const refusedFor = (index: number) => (index === 0 ? 600_000 : 60_000);
+		expect(getCreditsRefusalWait([seat, { ...seat, index: 1 }], { ...scope, refusedFor })).toBe(60_000);
+	});
+
+	it.each([
+		{ name: "zero balance", override: { balance: () => balance(0) } },
+		{ name: "outside strict pool", override: { inPool: () => false } },
+		{ name: "not refused", override: { refusedFor: () => 0 } },
+	])("reports no refusal end for $name", ({ override }) => {
+		expect(getCreditsRefusalWait([seat], { ...scope, refusedFor: () => 600_000, ...override })).toBe(0);
 	});
 });
 
