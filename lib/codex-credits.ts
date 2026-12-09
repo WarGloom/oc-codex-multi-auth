@@ -209,6 +209,11 @@ export class CreditsLedger {
 		return true;
 	}
 
+	/** Milliseconds until a refused account is offered credits again; 0 when it is not refused. */
+	refusedFor(key: string): number {
+		return this.isRefused(key) ? (this.refusedUntil.get(key) ?? 0) - this.now() : 0;
+	}
+
 	/** Spendable as far as this process knows: a fresh reading with credits and no refusal. */
 	isSpendable(key: string): boolean {
 		return !this.isRefused(key) && hasSpendableCredits(this.get(key));
@@ -357,6 +362,26 @@ export function getCreditsRecoveryWait(
 		});
 		const wait = Math.max(...blocks);
 		return Number.isFinite(wait) && wait > 0 ? [wait] : [];
+	});
+	return waits.length > 0 ? Math.min(...waits) : 0;
+}
+
+/**
+ * The soonest time a funded account that the backend refused for credits is
+ * offered again. A refusal ends at its own reset, which can come long before
+ * the plan reset, so the plan reset alone must not be reported as the time
+ * the model becomes usable. 0 when no funded account is refused.
+ */
+export function getCreditsRefusalWait(
+	explainability: readonly AccountSelectionExplainability[],
+	options: Pick<CreditsFallbackOptions, "inPool" | "unsupported" | "balance"> & { refusedFor: (index: number) => number },
+): number {
+	const waits = explainability.flatMap((entry) => {
+		if (!entry.enabled || !options.inPool(entry.index) || options.unsupported(entry.index)) return [];
+		if (entry.reasons.length !== 1 || entry.reasons[0] !== "quota-exhausted") return [];
+		if (!hasSpendableCredits(options.balance(entry.index))) return [];
+		const wait = options.refusedFor(entry.index);
+		return wait > 0 ? [wait] : [];
 	});
 	return waits.length > 0 ? Math.min(...waits) : 0;
 }

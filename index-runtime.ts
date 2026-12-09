@@ -310,6 +310,7 @@ import {
 	parseCreditsHeaders,
 	planCreditsFallback,
 	getCreditsRecoveryWait,
+	getCreditsRefusalWait,
 	type CreditsAccountSummary,
 	type CreditsBalance,
 } from "./lib/codex-credits.js";
@@ -4946,33 +4947,43 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						// backend rejected as not entitled to the model.
 						const attemptedCount = fetchedAccountKeys.size;
 						const unsupportedCount = unsupportedAccountKeys.size;
+						const creditExplainability = accountManager.getSelectionExplainability(modelFamily, model);
+						const creditScope = {
+							inPool: (index: number) => !strictAccountPool || isPoolMember(index),
+							unsupported: (index: number) => {
+								const account = accountManager.getAccountAt(index);
+								return account === null || isKnownUnsupported(account);
+							},
+							balance: (index: number) => {
+								const account = accountManager.getAccountAt(index);
+								return account === null ? undefined : creditsLedger.get(getCreditsAccountKey(account));
+							},
+						};
 						const creditWaitMs = spendCreditsEnabled ? getCreditsRecoveryWait(
-							accountManager.getSelectionExplainability(modelFamily, model),
+							creditExplainability,
 							{
+								...creditScope,
 								attempted: creditTraversal,
-								inPool: (index) => !strictAccountPool || isPoolMember(index),
-								unsupported: (index) => {
-									const account = accountManager.getAccountAt(index);
-									return account === null || isKnownUnsupported(account);
-								},
 								refused: (index) => {
 									const account = accountManager.getAccountAt(index);
 									return account === null || creditsLedger.isRefused(getCreditsAccountKey(account));
 								},
-								balance: (index) => {
-									const account = accountManager.getAccountAt(index);
-									return account === null ? undefined : creditsLedger.get(getCreditsAccountKey(account));
-								},
 								tokenWait: (index) => getTokenTracker().msUntilToken(index, quotaKey),
 							},
 						) : 0;
+						const creditRefusalWaitMs = spendCreditsEnabled ? getCreditsRefusalWait(creditExplainability, {
+							...creditScope,
+							refusedFor: (index) => {
+								const account = accountManager.getAccountAt(index);
+								return account === null ? 0 : creditsLedger.refusedFor(getCreditsAccountKey(account));
+							},
+						}) : 0;
 						const planWaitMs = accountManager.getMinWaitTimeForFamily(
 							modelFamily, model, strictAccountPool ? preferredAccountIds : undefined,
 							daybreakRequested ? daybreakUnsupportedAccountIndices : undefined,
 						);
-						const recoveryWaitMs = creditWaitMs > 0 && planWaitMs > 0
-							? Math.min(creditWaitMs, planWaitMs)
-							: planWaitMs || creditWaitMs;
+						const recoveryWaits = [creditWaitMs, planWaitMs, creditRefusalWaitMs].filter((wait) => wait > 0);
+						const recoveryWaitMs = recoveryWaits.length > 0 ? Math.min(...recoveryWaits) : 0;
 						if (
 							creditWaitMs > 0 && creditWaitMs <= MAX_ADVERTISED_RETRY_AFTER_MS &&
 							creditWaitMs === recoveryWaitMs &&

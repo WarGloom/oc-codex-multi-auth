@@ -5718,6 +5718,8 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 			const response = await prompt(sdk);
 			expect(response.status).toBe(429);
 			expect(fetchRoute.responseCalls()).toBe(0);
+			const body = (await response.json()) as { error: { type?: string; retry_after?: number } };
+			expect(body.error).toMatchObject({ type: "insufficient_quota", retry_after: 3 * 86_400 });
 		});
 
 		it("stops offering an account whose credits turn was refused", async () => {
@@ -5742,6 +5744,9 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 			const second = await prompt(sdk);
 			expect(second.status).not.toBe(200);
 			expect(fetchRoute.responseCalls()).toBe(1);
+			// The refusal ends at its 600 s reset, long before the three-day plan reset.
+			const body = (await second.json()) as { error: { type?: string; retry_after?: number } };
+			expect(body.error).toMatchObject({ type: "insufficient_quota", retry_after: 600 });
 		});
 
 		it("does not treat a transient throttle on a credits turn as a credits refusal", async () => {
