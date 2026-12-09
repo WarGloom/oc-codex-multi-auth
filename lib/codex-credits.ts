@@ -177,7 +177,7 @@ export class CreditsLedger {
 	private readonly refusedUntil = new Map<string, number>();
 
 	constructor(
-		private readonly now: () => number = Date.now,
+		private readonly now: () => number = () => Date.now(),
 		private readonly ttlMs = CREDITS_READING_TTL_MS,
 	) {}
 

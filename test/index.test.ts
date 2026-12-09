@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 import { LOG_DIR } from "../lib/logger.js";
 
 const { rewriteUrlForCodexMock } = vi.hoisted(() => ({
@@ -5722,7 +5722,10 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 			expect(body.error).toMatchObject({ type: "insufficient_quota", retry_after: 3 * 86_400 });
 		});
 
-		it("stops offering an account whose credits turn was refused", async () => {
+		// The balance reading expires after 5 minutes, before the 10-minute refusal ends.
+		it.each([{ elapsedMs: 0 }, { elapsedMs: 6 * 60_000 }])("stops offering an account whose credits turn was refused (after $elapsedMs ms)", async ({ elapsedMs }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			onTestFinished(() => { vi.useRealTimers(); });
 			const helpers = await import("../lib/request/fetch-helpers.js");
 			vi.mocked(helpers.handleErrorResponse).mockImplementation(async (response) => ({
 				response, rateLimit: { code: "usage_limit_reached", retryAfterMs: 600_000 }, quotaHeadersAuthoritative: true,
@@ -5741,12 +5744,13 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 			const account = manager.accounts[0];
 			if (!account) throw new TypeError("Missing fixture account");
 			expect(creditsLedger.isRefused(getCreditsAccountKey(account))).toBe(true);
+			vi.setSystemTime(Date.now() + elapsedMs);
 			const second = await prompt(sdk);
 			expect(second.status).not.toBe(200);
 			expect(fetchRoute.responseCalls()).toBe(1);
 			// The refusal ends at its 600 s reset, long before the three-day plan reset.
 			const body = (await second.json()) as { error: { type?: string; retry_after?: number } };
-			expect(body.error).toMatchObject({ type: "insufficient_quota", retry_after: 600 });
+			expect(body.error).toMatchObject({ type: "insufficient_quota", retry_after: 600 - elapsedMs / 1000 });
 		});
 
 		it("does not treat a transient throttle on a credits turn as a credits refusal", async () => {
@@ -5786,6 +5790,9 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 			const second = await prompt(sdk);
 			expect(second.status).not.toBe(200);
 			expect(fetchRoute.responseCalls()).toBe(1);
+			// A refusal of an account known to hold no credits does not shorten the plan wait.
+			const body = (await second.json()) as { error: { type?: string; retry_after?: number } };
+			expect(body.error).toMatchObject({ type: "insufficient_quota", retry_after: 3 * 86_400 });
 		});
 	});
 
