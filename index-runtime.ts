@@ -4973,6 +4973,14 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						) : 0;
 						const creditRefusalWaitMs = spendCreditsEnabled ? getCreditsRefusalWait(creditExplainability, {
 							...creditScope,
+							// A refusal outlives the reading's time to live, so judge it by the
+							// last known balance: the one recorded with the refused reply.
+							balance: (index) => {
+								const account = accountManager.getAccountAt(index);
+								return account === null
+									? undefined
+									: creditsLedger.get(getCreditsAccountKey(account), Number.POSITIVE_INFINITY);
+							},
 							refusedFor: (index) => {
 								const account = accountManager.getAccountAt(index);
 								return account === null ? 0 : creditsLedger.refusedFor(getCreditsAccountKey(account));
