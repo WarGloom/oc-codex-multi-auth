@@ -462,7 +462,10 @@ instead of waiting:
   when an account becomes unavailable or another request changes the current
   selection.
 - A credits turn the backend refuses keeps that account out until the reset
-  the refusal names.
+  the refusal names. When no account can serve, the reported wait
+  (`retry_after`, "Try again in") is the earliest such refusal end of a funded
+  account if it comes before the plan reset, so a host does not keep the model
+  in cooldown until the plan resets.
 - A plan turn or skipped rotation entry does not consume the account's credit
   opportunity. Credit traversal remains separate and bounded within each request.
 - If a funded credit account needs only a local token refill or temporary
