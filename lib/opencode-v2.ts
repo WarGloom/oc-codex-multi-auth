@@ -9,6 +9,7 @@
  * failing silently inside a hook.
  */
 import { createOpenAI } from "@ai-sdk/openai";
+import { responsesPrompt } from "./opencode-v2-prompt.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { Integration, type Credential, type Model, type Plugin } from "@opencode/plugin";
@@ -67,7 +68,8 @@ function createV2Language(
 	configuredHeaders?: Record<string, string>,
 ) {
 	type Options = Parameters<typeof model.doGenerate>[0];
-	const stateless = (options: Options): Options => {
+	type HostOptions = Omit<Options, "prompt"> & { readonly prompt: Parameters<typeof responsesPrompt>[0] };
+	const stateless = (options: HostOptions): Options => {
 		const openai: NonNullable<Options["providerOptions"]>[string] = { ...options.providerOptions?.openai, store: false };
 		delete openai.previousResponseId;
 		delete openai.conversation;
@@ -79,22 +81,21 @@ function createV2Language(
 			? openai.promptCacheKey
 			: promptCacheKeyFromHeaders(options.headers) ?? promptCacheKeyFromHeaders(configuredHeaders);
 		if (cacheKey) openai.promptCacheKey = cacheKey;
-		return { ...options, providerOptions: { ...options.providerOptions, openai } };
+		return { ...options, prompt: responsesPrompt(options.prompt), providerOptions: { ...options.providerOptions, openai } };
 	};
-	// The SDK only writes `strict` for tools that declare it, and the Codex
-	// backend treats an omitted flag as strict mode: every declared schema
-	// property becomes required, so the model fills optional args (e.g. the
-	// task tool's sessionID) with fabricated values. Pin strict:false unless
-	// the tool opted in itself.
-	const relaxTools = (options: Options): Options => ({
-		...options,
-		tools: options.tools?.map((tool) =>
-			tool.type === "function" ? { ...tool, strict: tool.strict ?? false } : tool),
-	});
 	return new Proxy(model, {
 		get(target, property, receiver) {
-			if (property === "doGenerate") return (options: Options) => target.doGenerate(stateless(relaxTools(options)));
-			if (property === "doStream") return (options: Options) => target.doStream(stateless(relaxTools(options)));
+			if (property === "doGenerate") return (options: HostOptions) => target.doGenerate(stateless(options));
+			if (property === "doStream") return async (options: HostOptions) => {
+				const result = await target.doStream(stateless(options));
+				type Part = Awaited<ReturnType<typeof target.doStream>>["stream"] extends ReadableStream<infer T> ? T : never;
+				const stream = result.stream.pipeThrough(new TransformStream<Part, Part>({
+					transform(part, controller) {
+						if (part.type !== "custom" || part.kind !== "openai.compaction") controller.enqueue(part);
+					},
+				}));
+				return { ...result, stream };
+			};
 			return Reflect.get(target, property, receiver);
 		},
 	});
@@ -485,9 +486,6 @@ async function setupScopedV2(
 			throw new Error("Connect a Codex multi-account OAuth method with /connect first");
 		};
 
-		// Headers each SDK instance was built with, so the language hook can derive
-		// the prompt cache key from provider-configured session affinity headers.
-		const sdkHeaders = new WeakMap<object, Record<string, string>>();
 		// The provider record's model inventory feeds the V1 loader's per-model
 		// config map; captured on each transform so the latest snapshot wins.
 		let providerModels: ReadonlyMap<string, Model.Info> | undefined;
@@ -552,8 +550,9 @@ async function setupScopedV2(
 				...(Object.keys(headers).length > 0 ? { headers } : {}),
 				fetch: createV2Fetch((input, init) => run(() => fetcher(input, init)), context.app.version),
 			});
-			sdkHeaders.set(sdk, headers);
-			event.sdk = sdk;
+			event.sdk = Object.assign(sdk, {
+				languageModel: (modelID: string) => createV2Language(sdk.responses(modelID), headers),
+			});
 		}), { providerID: "openai" }));
 		track(await context.model.transform((editor) => {
 			const supportsImages = supportsNativeImages(context.app.version);
@@ -612,11 +611,6 @@ async function setupScopedV2(
 				});
 			}
 		}));
-		track(await context.aisdk.hook("language", (event) => {
-			if (!enabled() || !isCodexChat(event.model)) return;
-			const sdk = event.sdk as ReturnType<typeof createOpenAI>;
-			event.language = createV2Language(sdk.responses(event.model.modelID), sdkHeaders.get(sdk));
-		}, { providerID: "openai" }));
 
 		if (supportsNativeImages(context.app.version) && typeof context.tool.hook === "function") {
 			track(await context.tool.hook("execute.before", (event) => run(async () => {
