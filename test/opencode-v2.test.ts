@@ -74,8 +74,9 @@ function host() {
 describe("V2 compatibility adapter", () => {
 	const event = vi.fn();
 	const callback = vi.fn();
-	const transport = vi.fn(async () => new Response("ok"));
-	const loader = vi.fn(async (getAuth: () => Promise<unknown>) => {
+	type Fetch = NonNullable<NonNullable<Parameters<typeof createOpenAI>[0]>["fetch"]>;
+	const transport = vi.fn<Fetch>(async () => new Response("ok"));
+	const loader = vi.fn(async (getAuth: () => Promise<unknown>): Promise<{ readonly apiKey: string; readonly fetch: Fetch }> => {
 		await getAuth();
 		return { apiKey: "placeholder", fetch: transport };
 	});
@@ -93,6 +94,20 @@ describe("V2 compatibility adapter", () => {
 		} });
 	});
 	afterEach(() => vi.restoreAllMocks());
+
+	type HostOptions = Parameters<NonNullable<AISDKHooks["language"]["language"]>["doStream"]>[0];
+	type ResponsesModel = ReturnType<ReturnType<typeof createOpenAI>["languageModel"]>;
+	type ResponsesOptions = Parameters<ResponsesModel["doStream"]>[0];
+	type V2Model = ResponsesModel & { doStream(options: HostOptions): ReturnType<ResponsesModel["doStream"]> };
+
+	async function language(h: ReturnType<typeof host>, fetch: Fetch, options: AISDKHooks["sdk"]["options"] = {}) {
+		loader.mockResolvedValueOnce({ apiKey: "placeholder", fetch });
+		const sdkEvent: AISDKHooks["sdk"] = { model: h.model, package: h.provider.package, options };
+		await h.hooks.get("sdk")?.(sdkEvent);
+		const sdk: { languageModel(id: string): V2Model } | undefined = sdkEvent.sdk;
+		if (!sdk) throw new Error("Expected the Codex SDK");
+		return sdk.languageModel(h.model.modelID);
+	}
 
 	// The surface probe warn-logs once per process, so this case has to be the
 	// first setupV2 call in the file — the module-level flag is consumed by it.
@@ -200,16 +215,11 @@ describe("V2 compatibility adapter", () => {
 		const cleanup = await setupV2(h.context, mocks.runtime);
 		const captured: Record<string, unknown>[] = [];
 		const stop = new Error("captured request");
-		const sdk = createOpenAI({
-			apiKey: "test-key",
-			fetch: async (_input, init) => {
-				captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-				throw stop;
-			},
+		const model = await language(h, async (_input, init) => {
+			captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			throw stop;
 		});
-		const languageEvent: AISDKHooks["language"] = { model: h.model, sdk };
-		await h.hooks.get("language")?.(languageEvent);
-		const options: Parameters<ReturnType<typeof sdk.responses>["doGenerate"]>[0] = {
+		const options: Parameters<typeof model.doGenerate>[0] = {
 			providerOptions: { openai: { store: true, previousResponseId: "resp_old", conversation: "conv_old", parallelToolCalls: false } },
 			prompt: [
 				{ role: "user", content: [{ type: "text", text: "hi" }] },
@@ -223,14 +233,14 @@ describe("V2 compatibility adapter", () => {
 			],
 		};
 		try {
-			await expect(languageEvent.language![method](options)).rejects.toThrow("captured request");
+			await expect(model[method](options)).rejects.toThrow("captured request");
 			expect(captured).toHaveLength(1);
 			const body = captured[0]!;
 			expect(body).toMatchObject({ store: false, parallel_tool_calls: false });
 			expect(body).not.toHaveProperty("previous_response_id");
 			expect(body).not.toHaveProperty("conversation");
 			expect(body.input).toEqual(expect.arrayContaining([
-				expect.objectContaining({ role: "assistant", content: [{ type: "output_text", text: "Hello!" }] }),
+				expect.objectContaining({ role: "assistant", content: "Hello!" }),
 				expect.objectContaining({ type: "reasoning", encrypted_content: "encrypted-history" }),
 				expect.objectContaining({ type: "function_call", call_id: "call_limits" }),
 				expect.objectContaining({ type: "function_call_output", call_id: "call_limits", output: "Quota available" }),
@@ -247,33 +257,28 @@ describe("V2 compatibility adapter", () => {
 		const cleanup = await setupV2(h.context, mocks.runtime);
 		const captured: Record<string, unknown>[] = [];
 		const stop = new Error("captured request");
-		const sdk = createOpenAI({
-			apiKey: "test-key",
-			fetch: async (_input, init) => {
-				captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-				throw stop;
-			},
+		const model = await language(h, async (_input, init) => {
+			captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			throw stop;
 		});
-		const languageEvent: AISDKHooks["language"] = { model: h.model, sdk };
-		await h.hooks.get("language")?.(languageEvent);
 		const affinity = `ses_${"a1".repeat(32)}`;
-		const prompt: Parameters<ReturnType<typeof sdk.responses>["doGenerate"]>[0]["prompt"] = [
+		const prompt: Parameters<typeof model.doGenerate>[0]["prompt"] = [
 			{ role: "user", content: [{ type: "text", text: "run it" }] },
 			{ role: "assistant", content: [{ type: "tool-call", toolCallId: "call_1", toolName: "bash", input: "{}" }] },
 			{ role: "tool", content: [{ type: "tool-result", toolCallId: "call_1", toolName: "bash", output: { type: "text", value: "done" } }] },
 		];
 		try {
 			// OpenCode's AI SDK bridge forwards these headers but not LLMRequest.promptCacheKey.
-			await expect(languageEvent.language![method]({
+			await expect(model[method]({
 				prompt,
 				headers: { "x-session-affinity": affinity, "X-Session-Id": affinity, "x-opencode-session": affinity },
 			})).rejects.toThrow("captured request");
-			await expect(languageEvent.language![method]({
+			await expect(model[method]({
 				prompt,
 				headers: { "x-session-affinity": affinity },
 				providerOptions: { openai: { promptCacheKey: "host-supplied" } },
 			})).rejects.toThrow("captured request");
-			await expect(languageEvent.language![method]({ prompt })).rejects.toThrow("captured request");
+			await expect(model[method]({ prompt })).rejects.toThrow("captured request");
 			expect(captured).toHaveLength(3);
 			expect(captured[0]!.prompt_cache_key).toBe("a1".repeat(32));
 			expect(captured[1]!.prompt_cache_key).toBe("host-supplied");
@@ -287,33 +292,24 @@ describe("V2 compatibility adapter", () => {
 		const h = host();
 		const cleanup = await setupV2(h.context, mocks.runtime);
 		const configured = `ses_${"c3".repeat(32)}`;
-		const sdkEvent: AISDKHooks["sdk"] = {
-			model: h.model,
-			package: h.provider.package,
-			options: { headers: { "x-session-affinity": configured } },
-		};
-		await h.hooks.get("sdk")?.(sdkEvent);
-		const languageEvent: AISDKHooks["language"] = { model: h.model, sdk: sdkEvent.sdk! };
-		await h.hooks.get("language")?.(languageEvent);
 		const captured: Record<string, unknown>[] = [];
 		const stop = new Error("captured request");
-		transport.mockImplementation(async (_input: unknown, init?: RequestInit) => {
+		const model = await language(h, async (_input, init) => {
 			captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
 			throw stop;
-		});
-		const prompt: Parameters<NonNullable<typeof languageEvent.language>["doGenerate"]>[0]["prompt"] = [
+		}, { headers: { "x-session-affinity": configured } });
+		const prompt: Parameters<typeof model.doGenerate>[0]["prompt"] = [
 			{ role: "user", content: [{ type: "text", text: "hi" }] },
 		];
 		try {
-			await expect(languageEvent.language!.doGenerate({ prompt })).rejects.toThrow("captured request");
+			await expect(model.doGenerate({ prompt })).rejects.toThrow("captured request");
 			// Per-call affinity headers still win over the provider-level ones.
-			await expect(languageEvent.language!.doGenerate({ prompt, headers: { "x-session-affinity": "per-call" } }))
+			await expect(model.doGenerate({ prompt, headers: { "x-session-affinity": "per-call" } }))
 				.rejects.toThrow("captured request");
 			expect(captured).toHaveLength(2);
 			expect(captured[0]!.prompt_cache_key).toBe("c3".repeat(32));
 			expect(captured[1]!.prompt_cache_key).toBe("per-call");
 		} finally {
-			transport.mockImplementation(async () => new Response("ok"));
 			await cleanup();
 		}
 	});
@@ -336,18 +332,13 @@ describe("V2 compatibility adapter", () => {
 		const cleanup = await setupV2(h.context, mocks.runtime);
 		const wire: Array<{ init: RequestInit | undefined }> = [];
 		const stop = new Error("captured request");
-		const sdk = createOpenAI({
-			apiKey: "test-key",
-			fetch: createV2Fetch(async (_input, init) => {
-				wire.push({ init });
-				throw stop;
-			}, "2.0.32"),
+		const model = await language(h, async (_input, init) => {
+			wire.push({ init });
+			throw stop;
 		});
-		const languageEvent: AISDKHooks["language"] = { model: h.model, sdk };
-		await h.hooks.get("language")?.(languageEvent);
 		const affinity = `ses_${"b2".repeat(32)}`;
 		const headers = { "x-session-affinity": affinity, "X-Session-Id": affinity, "x-opencode-session": affinity };
-		const toolCallTurn: Parameters<ReturnType<typeof sdk.responses>["doStream"]>[0]["prompt"] = [
+		const toolCallTurn: Parameters<typeof model.doStream>[0]["prompt"] = [
 			{ role: "system", content: "You are a coding agent." },
 			{ role: "user", content: [{ type: "text", text: "run printf" }] },
 		];
@@ -361,7 +352,7 @@ describe("V2 compatibility adapter", () => {
 		];
 		try {
 			for (const prompt of [toolCallTurn, continuation]) {
-				await expect(languageEvent.language!.doStream({ prompt, headers })).rejects.toThrow("captured request");
+				await expect(model.doStream({ prompt, headers })).rejects.toThrow("captured request");
 			}
 			expect(wire).toHaveLength(2);
 			const expected = "b2".repeat(32);
@@ -382,23 +373,118 @@ describe("V2 compatibility adapter", () => {
 		}
 	});
 
+	it.each(["v3", "v4"] as const)("sends %s prompt images and media tool results through the V4 SDK", async (version) => {
+		const h = host();
+		const cleanup = await setupV2(h.context, mocks.runtime);
+		const outbound = vi.fn();
+		try {
+			const model = await language(h, async (_input, init) => {
+				outbound(JSON.parse(String(init?.body)));
+				throw new Error("captured request");
+			});
+			const bytes = new Uint8Array([1, 2, 3]);
+			const url = new URL("https://example.test/tool.png");
+			const document = { mediaType: "application/pdf", filename: "tool.pdf" } as const;
+			const call = { type: "tool-call", toolCallId: "call_1", toolName: "inspect", input: {} } as const;
+			const result = { type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName } as const;
+			if (version === "v3") {
+				const options: HostOptions = { prompt: [
+					{ role: "user", content: [{ type: "file", mediaType: "image/png", data: bytes }] },
+					{ role: "assistant", content: [call] },
+					{ role: "tool", content: [{ ...result, output: { type: "content", value: [
+						{ type: "image-url", url: url.href },
+						{ ...document, type: "file-data", data: "BAUG" },
+					] } }] },
+				] };
+				await expect(model.doStream(options)).rejects.toThrow("captured request");
+			} else {
+				const options: ResponsesOptions = { prompt: [
+					{ role: "user", content: [{ type: "file", mediaType: "image/png", data: { type: "data", data: bytes } }] },
+					{ role: "assistant", content: [call] },
+					{ role: "tool", content: [{ ...result, output: { type: "content", value: [
+						{ type: "file", mediaType: "image", data: { type: "url", url } },
+						{ ...document, type: "file", data: { type: "data", data: "BAUG" } },
+					] } }] },
+				] };
+				await expect(model.doStream(options)).rejects.toThrow("captured request");
+			}
+			expect(outbound.mock.calls).toEqual([[expect.objectContaining({ input: expect.arrayContaining([
+				expect.objectContaining({ role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AQID" }] }),
+				{ type: "function_call_output", call_id: "call_1", output: [
+					{ type: "input_image", image_url: url.href },
+					{ type: "input_file", filename: "tool.pdf", file_data: "data:application/pdf;base64,BAUG" },
+				] },
+			]) })]]);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it.each([
+		["persistent", "disabled"],
+		["high", "high"],
+	])("sends Astra effort %s as %s and decodes the streamed tool call", async (reasoningEffort, wireEffort) => {
+		const h = host();
+		h.model.modelID = Model.ID.make("gpt-6.3-astra");
+		const cleanup = await setupV2(h.context, mocks.runtime);
+		const item = { type: "function_call", id: "fc_1", call_id: "call_1", name: "inspect" };
+		const events = [
+			{ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+			{ type: "response.function_call_arguments.delta", item_id: item.id, output_index: 0, delta: "{}" },
+			{ type: "response.output_item.done", output_index: 0, item: { ...item, arguments: "{}", status: "completed" } },
+			{ type: "response.output_item.done", output_index: 1, item: { type: "compaction", id: "cmp_1", encrypted_content: "opaque" } },
+			{ type: "response.completed", response: { usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } } },
+		];
+		const outbound = vi.fn(async (_body: unknown) => new Response(
+			events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+			{ headers: { "content-type": "text/event-stream" } },
+		));
+		try {
+			const model = await language(h, async (_input, init) => {
+				const request = await transformRequestForCodex(
+					init, "https://chatgpt.com/backend-api/codex/responses", { global: {}, models: {} }, true,
+					undefined, { requestTransformMode: "native" },
+				);
+				return outbound(JSON.parse(String(request?.updatedInit.body)));
+			});
+			const { stream } = await model.doStream({
+				prompt: [{ role: "user", content: [{ type: "text", text: "Inspect" }] }],
+				providerOptions: { openai: { reasoningEffort } },
+				tools: [{ type: "function", name: "inspect", inputSchema: { type: "object", properties: {} } }],
+			});
+			const parts = [];
+			for await (const part of stream) parts.push(part);
+			expect(outbound.mock.calls).toEqual([[expect.objectContaining({
+				model: "gpt-6.3-astra", reasoning: expect.objectContaining({ effort: wireEffort }), stream: true,
+			})]]);
+			expect(model.specificationVersion).toBe("v4");
+			expect(parts.filter((part) => part.type !== "stream-start")).toMatchObject([
+				{ type: "tool-input-start", id: "call_1", toolName: "inspect" },
+				{ type: "tool-input-delta", id: "call_1", delta: "{}" },
+				{ type: "tool-input-end", id: "call_1" },
+				{ type: "tool-call", toolCallId: "call_1", toolName: "inspect", input: "{}" },
+				{
+					type: "finish", finishReason: { unified: "tool-calls" },
+					usage: { inputTokens: { total: 7 }, outputTokens: { total: 3 } },
+				},
+			]);
+		} finally {
+			await cleanup();
+		}
+	});
+
 	it.each(["doGenerate", "doStream"] as const)("emits strict:false for function tools that omit it so optional args stay optional (%s)", async (method) => {
 		const h = host();
 		const cleanup = await setupV2(h.context, mocks.runtime);
 		const captured: Record<string, unknown>[] = [];
 		const stop = new Error("captured request");
-		const sdk = createOpenAI({
-			apiKey: "test-key",
-			fetch: async (_input, init) => {
-				captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-				throw stop;
-			},
+		const model = await language(h, async (_input, init) => {
+			captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			throw stop;
 		});
-		const languageEvent: AISDKHooks["language"] = { model: h.model, sdk };
-		await h.hooks.get("language")?.(languageEvent);
 		// Mirrors OpenCode's task tool: sessionID is optional because a fresh
 		// subagent has no session to continue.
-		const options: Parameters<ReturnType<typeof sdk.responses>["doGenerate"]>[0] = {
+		const options: Parameters<typeof model.doGenerate>[0] = {
 			prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
 			tools: [
 				{
@@ -431,7 +517,7 @@ describe("V2 compatibility adapter", () => {
 			],
 		};
 		try {
-			await expect(languageEvent.language![method](options)).rejects.toThrow("captured request");
+			await expect(model[method](options)).rejects.toThrow("captured request");
 			expect(captured).toHaveLength(1);
 			const tools = captured[0]!.tools as Array<Record<string, unknown>>;
 			expect(tools.find((tool) => tool.name === "task")).toMatchObject({ strict: false });
@@ -691,7 +777,7 @@ describe("V2 compatibility adapter", () => {
 	it("disposes every SDK registration on unload", async () => {
 		const h = host();
 		const cleanup = await setupV2(h.context, mocks.runtime);
-		expect(h.registrations.length).toBeGreaterThanOrEqual(7);
+		expect(h.registrations).toHaveLength(6);
 		await cleanup();
 		for (const registration of h.registrations) {
 			expect(registration.dispose).toHaveBeenCalledTimes(1);
