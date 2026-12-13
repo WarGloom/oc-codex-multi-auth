@@ -125,7 +125,7 @@
     "vitest": "^4.1.11"
   },
   "dependencies": {
-    "@ai-sdk/openai": "^3.0.117",
+    "@ai-sdk/openai": "4.0.134",
     "@napi-rs/keyring": "~1.2.0",
     "@opencode-ai/plugin": "1.19.6",
     "@opencode/plugin": "2.4.3",
