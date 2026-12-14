@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Model, Provider, type Plugin } from "@opencode/plugin";
+import { Agent, Connection, Credential, Model, Provider, type Plugin } from "@opencode/plugin";
+import { Session } from "@opencode/schema/session";
 import { z } from "zod";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { AISDKHooks } from "@opencode/plugin/promise/aisdk";
+import type { SessionHooks } from "@opencode/plugin/promise/session";
 import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/promise/integration";
 import type { Info as ToolInfo } from "@opencode/plugin/promise/tool";
 import { CodexStatusRpc } from "../lib/opencode-v2-rpc.js";
@@ -41,10 +43,18 @@ function host() {
 	};
 	const model = Model.Info.default(Provider.ID.make("openai"), Model.ID.make("gpt-5.5"));
 	const provider = Provider.Info.empty(Provider.ID.make("openai"));
+	const models = new Map([[model.id, model]]);
+	const sessionHook = vi.fn(async <K extends keyof SessionHooks>(
+		_name: K,
+		_handler: (event: SessionHooks[K]) => void | Promise<void>,
+	) => registered());
 	const editor = {
 		update: (_id: string, update: (value: typeof provider) => void) => update(provider),
-		get: () => ({ provider, models: new Map([[model.id, model]]) }),
-		models: { update: (_provider: string, _id: string, update: (value: typeof model) => void) => update(model) },
+		get: () => ({ provider, models: new Map([...models, [model.id, model]]) }),
+		models: { update: (_provider: string, id: Model.ID, update: (value: typeof model) => void) => {
+			const info = id === model.id ? model : models.get(id);
+			if (info) update(info);
+		} },
 	};
 	const context = {
 		app: { version: "2.0.16" },
@@ -60,15 +70,22 @@ function host() {
 		provider: { reload: vi.fn(), transform: async (callback: (input: unknown) => void) => { callback(editor); return registered(); } },
 		model: { transform: async (callback: (input: unknown) => void) => {
 			callback({
-				list: () => [model], update: (_provider: string, _id: string, update: (value: typeof model) => void) => update(model),
+				list: () => [...models.values()],
+				get: (_provider: string, id: Model.ID) => models.get(id),
+				update: (_provider: string, id: Model.ID, update: (value: typeof model) => void) => {
+					const item = models.get(id) ?? Model.Info.default(provider.id, id);
+					update(item);
+					models.set(id, item);
+				},
 			});
 			return registered();
 		} },
 		aisdk: { hook: vi.fn(async (name, callback) => { hooks.set(name, callback); return registered(); }) },
 		tool: { transform: async (callback: (input: unknown) => void) => { callback({ add: (value: ToolInfo) => tools.push(value) }); return registered(); } },
+		session: { hook: sessionHook },
 		event: { subscribe: vi.fn(async function* () { /* empty public event stream */ }) },
 	};
-	return { context: context as unknown as Plugin.Context, registerRpc: context.rpc.register, methods, tools, hooks, model, provider, registrations };
+	return { context: context as unknown as Plugin.Context, app: context.app, models, sessionHook, registerRpc: context.rpc.register, methods, tools, hooks, model, provider, registrations };
 }
 
 describe("V2 compatibility adapter", () => {
@@ -199,12 +216,21 @@ describe("V2 compatibility adapter", () => {
 		await cleanup();
 	});
 
-	it("leaves API-key-only OpenAI routing alone", async () => {
-		mocks.loadAccounts.mockResolvedValue(null);
+	it.each(["API key", "no connection or pool"])("keeps OpenAI native and hides persistent-24h with %s", async (mode) => {
 		const h = host();
+		h.app.version = "2.5.1";
+		const astraID = Model.ID.make("gpt-6.3-astra");
+		h.models.set(astraID, Model.Info.default(h.provider.id, astraID));
+		if (mode === "API key") {
+			vi.mocked(h.context.integration.connection.active).mockResolvedValue(Connection.EnvInfo.make({ type: "env", name: "OPENAI_API_KEY" }));
+			vi.mocked(h.context.integration.connection.resolve).mockResolvedValue(Credential.Key.make({ type: "key", key: "fixture" }));
+		} else {
+			mocks.loadAccounts.mockResolvedValue(null);
+		}
 		const original = h.provider.package;
 		const cleanup = await setupV2(h.context, mocks.runtime);
 		expect(h.provider.package).toBe(original);
+		expect(h.models.get(astraID)?.variants).toEqual([]);
 		await h.hooks.get("sdk")?.({ model: h.model, package: original, options: {} });
 		expect(loader).not.toHaveBeenCalled();
 		await cleanup();
@@ -417,6 +443,80 @@ describe("V2 compatibility adapter", () => {
 			]) })]]);
 		} finally {
 			await cleanup();
+		}
+	});
+
+	it("offers persistent-24h only on pooled Astra and routes its native POST through the authenticated fetch", async () => {
+		const h = host();
+		const astraID = Model.ID.make("gpt-6.3-astra");
+		const base = Model.Info.default(h.provider.id, astraID);
+		base.variants = [{ id: Model.VariantID.make("persistent"), settings: { reasoningEffort: "disabled" } }];
+		h.app.version = "2.5.1";
+		h.provider.settings = { transport: "websocket", encoding: "zstd" };
+		h.models.set(astraID, base);
+		const response = new Response("synthetic stream");
+		const fetcher = vi.fn<Fetch>().mockResolvedValue(response);
+		loader.mockImplementationOnce(async (getAuth) => {
+			await getAuth();
+			return { apiKey: "placeholder", fetch: fetcher };
+		});
+		const dispose = await setupV2(h.context, mocks.runtime);
+		try {
+			const variant = Model.VariantID.make("persistent-24h");
+			expect(h.models.get(astraID)?.variants).toMatchObject([
+				{ id: "persistent", settings: { reasoningEffort: "disabled" } },
+				{ id: variant, settings: { experimental: { persistentReasoning: { deadline: "24h" } },
+					reasoningSummary: "detailed", textVerbosity: "medium", include: ["reasoning.encrypted_content"] } },
+			]);
+			expect(h.model.variants).toEqual([]);
+			expect(h.provider.settings).toEqual({ transport: "websocket", encoding: "zstd" });
+			const resolve = h.sessionHook.mock.calls.find(([name]) => name === "experimental.model.resolve")?.[1];
+			const send = h.sessionHook.mock.calls.find(([name]) => name === "http.request")?.[1];
+			if (!resolve || !send) throw new Error("Expected the native deadline hooks");
+			const ordinary = {
+				sessionID: Session.ID.make("ses_test"), agent: Agent.ID.make("build"), kind: "primary" as const,
+				model: Model.Ref.make({ providerID: h.provider.id, id: astraID, variant: Model.VariantID.make("persistent") }),
+			};
+			const route = { ...ordinary, model: { ...ordinary.model, variant } };
+			await resolve(ordinary);
+			expect(ordinary.model.id).toBe(astraID);
+			await resolve(route);
+			const hidden = h.models.get(route.model.id);
+			expect(hidden).toMatchObject({ enabled: false, modelID: astraID, package: "@opencode/ai/providers/azure/responses", settings: { encoding: "none", compaction: { type: "native" } } });
+			expect(hidden?.settings).not.toHaveProperty("apiKey");
+			const native = { model: astraID, include: ["reasoning.encrypted_content"], tools: [{ type: "clock" }], reasoning: { experimental: { persistent: { deadline: "24h" } } } };
+			const body = { ...native, store: false, stream: true };
+			const request = (data: unknown, headers: Record<string, string> = {}, suffix = "") => new Request(`${hidden?.settings?.baseURL}/responses${suffix}`, {
+				method: "POST", body: JSON.stringify(data), headers,
+			});
+			await expect(send({ ...route, request: request({ ...body, reasoning: { effort: "disabled" } }) })).rejects.toThrow("did not encode");
+			await expect(send({ ...route, request: request(body, { "content-encoding": "zstd" }) })).rejects.toThrow("HTTP route");
+			await expect(send({ ...route, request: request({ ...body, truncation: "disabled" }) })).rejects.toThrow("did not encode");
+			const compact = { ...route, kind: "compaction" as const, model: { ...ordinary.model, variant } };
+			await resolve(compact);
+			expect(compact.model).toEqual(route.model);
+			const compactWire = { ...native, input: [{ type: "reasoning_deadline", id: "rd_1", deadline: "2026-12-16T00:00:00Z" }] };
+			await expect(send({ ...compact, request: request({ ...compactWire, store: false }, {}, "/compact") })).rejects.toThrow("did not encode");
+			await expect(send({ ...compact, request: request({ ...compactWire, input: [] }, {}, "/compact") })).rejects.toThrow("requires the active deadline");
+			expect(fetcher).not.toHaveBeenCalled();
+			const event = { ...route, request: request(body, { authorization: "fixture", "api-key": "fixture" }), response: undefined };
+			await send(event);
+			expect(event.response).toBe(response);
+			const compactEvent = { ...compact, request: request(compactWire, {}, "/compact"), response: undefined };
+			await send(compactEvent);
+			expect(compactEvent.response).toBe(response);
+			const checkpointWire = { ...native, input: [{ type: "compaction", encrypted_content: "fixture-checkpoint" }] };
+			const checkpointEvent = { ...compact, request: request(checkpointWire, {}, "/compact"), response: undefined };
+			await send(checkpointEvent);
+			expect(checkpointEvent.response).toBe(response);
+			const headers = { "content-type": "application/json", "user-agent": "opencode/2.5.1" };
+			expect(fetcher.mock.calls).toEqual([
+				["https://chatgpt.com/backend-api/codex/responses", { method: "POST", body: JSON.stringify(body), signal: event.request.signal, headers }],
+				["https://chatgpt.com/backend-api/codex/responses/compact", { method: "POST", body: JSON.stringify(compactWire), signal: compactEvent.request.signal, headers }],
+				["https://chatgpt.com/backend-api/codex/responses/compact", { method: "POST", body: JSON.stringify(checkpointWire), signal: checkpointEvent.request.signal, headers }],
+			]);
+		} finally {
+			await dispose();
 		}
 	});
 
