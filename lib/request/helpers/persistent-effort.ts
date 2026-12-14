@@ -9,6 +9,15 @@
  */
 import { GPT_63_ASTRA_MODEL_ID, getNormalizedModel } from "./model-map.js";
 import { stripEffortSuffix } from "./effort-suffix.js";
+import { isRecord } from "../../utils.js";
+
+export const PERSISTENT_DEADLINE = "24h";
+
+export function hasPersistentDeadline(reasoning: unknown): boolean {
+	if (!isRecord(reasoning) || !isRecord(reasoning.experimental)) return false;
+	const persistent = reasoning.experimental.persistent;
+	return isRecord(persistent) && persistent.deadline === PERSISTENT_DEADLINE;
+}
 
 /** Responses API wire value Codex sends for the `persistent` effort. */
 export const PERSISTENT_WIRE_EFFORT = "disabled" as const;
@@ -58,11 +67,13 @@ export const PERSISTENT_MAX_STREAM_DURATION_MS = 24 * 60 * 60 * 1000;
  * persistent limits above; a larger configured value still wins. Everything
  * else keeps the configured limits.
  */
-export function resolveStreamLimitsForEffort(
-	effort: unknown,
+export function resolvePersistentStreamLimits(
+	reasoning: unknown,
 	limits: { streamStallTimeoutMs: number; maxStreamDurationMs: number },
 ): { streamStallTimeoutMs: number; maxStreamDurationMs: number } {
-	if (!isPersistentReasoningEffort(effort)) return limits;
+	if (!hasPersistentDeadline(reasoning) && !(isRecord(reasoning) && isPersistentReasoningEffort(reasoning.effort))) {
+		return limits;
+	}
 	return {
 		streamStallTimeoutMs: Math.max(limits.streamStallTimeoutMs, PERSISTENT_STREAM_STALL_TIMEOUT_MS),
 		maxStreamDurationMs: Math.max(limits.maxStreamDurationMs, PERSISTENT_MAX_STREAM_DURATION_MS),
@@ -70,17 +81,11 @@ export function resolveStreamLimitsForEffort(
 }
 
 /**
- * Whether a model fallback must not happen because the request carries the
- * persistent effort and the target can't serve it. Degrading would need the
- * effort quietly changed, or fail with a less useful error than the original,
- * so the caller surfaces the original error instead.
+ * Deadline requests stay on the chosen model; legacy persistent effort may
+ * only move to a model that supports that effort.
  */
-export function persistentEffortBlocksFallback(
-	reasoning: { effort?: unknown } | undefined,
-	targetModel: string,
-): boolean {
-	return (
-		isPersistentReasoningEffort(reasoning?.effort) &&
-		!modelSupportsPersistentEffort(targetModel)
+export function persistentReasoningBlocksFallback(reasoning: unknown, targetModel: string): boolean {
+	return hasPersistentDeadline(reasoning) || (
+		isRecord(reasoning) && isPersistentReasoningEffort(reasoning.effort) && !modelSupportsPersistentEffort(targetModel)
 	);
 }

@@ -3,8 +3,8 @@ import {
 	PERSISTENT_WIRE_EFFORT,
 	isPersistentReasoningEffort,
 	modelSupportsPersistentEffort,
-	persistentEffortBlocksFallback,
-	resolveStreamLimitsForEffort,
+	persistentReasoningBlocksFallback,
+	resolvePersistentStreamLimits,
 } from "../lib/request/helpers/persistent-effort.js";
 import { getEffortSuffix } from "../lib/request/helpers/effort-suffix.js";
 import {
@@ -14,6 +14,7 @@ import {
 	transformRequestBody,
 } from "../lib/request/request-transformer.js";
 import {
+	createCodexHeaders,
 	getUnsupportedCodexModelInfo,
 	handleErrorResponse,
 	transformRequestForCodex,
@@ -57,28 +58,73 @@ describe("persistent reasoning effort", () => {
 	it("blocks a model fallback onto a target without persistent", () => {
 		expect(isPersistentReasoningEffort("disabled")).toBe(true);
 		expect(isPersistentReasoningEffort("max")).toBe(false);
-		expect(persistentEffortBlocksFallback({ effort: "disabled" }, "gpt-6.2-astra")).toBe(true);
-		expect(persistentEffortBlocksFallback({ effort: "persistent" }, "gpt-5.6-luna")).toBe(true);
-		expect(persistentEffortBlocksFallback({ effort: "disabled" }, ASTRA_63)).toBe(false);
-		expect(persistentEffortBlocksFallback({ effort: "max" }, "gpt-6.2-astra")).toBe(false);
-		expect(persistentEffortBlocksFallback(undefined, "gpt-6.2-astra")).toBe(false);
+		expect(persistentReasoningBlocksFallback({ effort: "disabled" }, "gpt-6.2-astra")).toBe(true);
+		expect(persistentReasoningBlocksFallback({ effort: "persistent" }, "gpt-5.6-luna")).toBe(true);
+		expect(persistentReasoningBlocksFallback({ effort: "disabled" }, ASTRA_63)).toBe(false);
+		expect(persistentReasoningBlocksFallback({ effort: "max" }, "gpt-6.2-astra")).toBe(false);
+		expect(persistentReasoningBlocksFallback(undefined, "gpt-6.2-astra")).toBe(false);
 	});
 
 	it("lifts the non-streaming stall and total caps for persistent turns only", () => {
 		const configured = { streamStallTimeoutMs: 45_000, maxStreamDurationMs: 300_000 };
-		expect(resolveStreamLimitsForEffort("high", configured)).toBe(configured);
-		expect(resolveStreamLimitsForEffort(undefined, configured)).toBe(configured);
-		expect(resolveStreamLimitsForEffort("disabled", configured)).toEqual({
+		expect(resolvePersistentStreamLimits({ effort: "high" }, configured)).toBe(configured);
+		expect(resolvePersistentStreamLimits(undefined, configured)).toBe(configured);
+		expect(resolvePersistentStreamLimits({ effort: "disabled" }, configured)).toEqual({
 			streamStallTimeoutMs: 300_000,
 			maxStreamDurationMs: 24 * 60 * 60 * 1000,
 		});
 		// A larger configured value still wins.
 		expect(
-			resolveStreamLimitsForEffort("persistent", {
+			resolvePersistentStreamLimits({ effort: "persistent" }, {
 				streamStallTimeoutMs: 900_000,
 				maxStreamDurationMs: 48 * 60 * 60 * 1000,
 			}),
 		).toEqual({ streamStallTimeoutMs: 900_000, maxStreamDurationMs: 48 * 60 * 60 * 1000 });
+	});
+
+	it("keeps native deadline mode through lite shaping, legacy settings, and pool policy", async () => {
+		const reasoning = { summary: "detailed", experimental: { persistent: { deadline: "24h" } } };
+		const timing = [
+			{ type: "reasoning_deadline", id: "rd_1", deadline: "2026-12-16T00:00:00Z" },
+			{ type: "current_time_reminder", id: "time_1", current_time: "2026-12-15T00:00:00Z" },
+			{ type: "clock_call", id: "cc_1", call_id: "clock_1" },
+			{ type: "clock_call_output", id: "cco_1", call_id: "clock_1", output: "2026-12-15T00:00:00Z" },
+		];
+		const fn = { type: "function", name: "inspect", parameters: { type: "object", properties: {} }, strict: false };
+		const user = { type: "message", role: "user", content: "Continue" };
+		const converted = await transformRequestForCodex({
+			body: JSON.stringify({ model: ASTRA_63, reasoning, stream: true, tools: [fn, { type: "clock" }], input: [...timing, user] }),
+		}, "https://chatgpt.com/backend-api/codex/responses", { global: {}, models: {} }, true, undefined, {
+			requestTransformMode: "legacy", fastSession: true, fastSessionStrategy: "always", injectModelIdentity: false,
+		});
+		expect(JSON.parse(String(converted?.updatedInit.body))).toEqual({
+			model: ASTRA_63, reasoning: { ...reasoning, context: "all_turns" }, stream: true, store: false,
+			include: ["reasoning.encrypted_content"], parallel_tool_calls: false, tools: [{ type: "clock" }],
+			text: { verbosity: "low" }, input: [
+				{ type: "additional_tools", role: "developer", tools: [{ type: "namespace", name: "functions", description: "", tools: [fn] }] },
+				...timing, user,
+			],
+		});
+		expect(persistentReasoningBlocksFallback(converted?.body.reasoning, "gpt-6.2-astra")).toBe(true);
+		expect(resolvePersistentStreamLimits(converted?.body.reasoning, { streamStallTimeoutMs: 45_000, maxStreamDurationMs: 300_000 }))
+			.toEqual({ streamStallTimeoutMs: 300_000, maxStreamDurationMs: 24 * 60 * 60 * 1000 });
+	});
+
+	it("leaves the native timed compaction checkpoint request unshaped", async () => {
+		const body = JSON.stringify({
+			model: ASTRA_63,
+			input: [{ type: "compaction", id: "cmp_1", encrypted_content: "fixture-checkpoint" }],
+			reasoning: { experimental: { persistent: { deadline: "24h" } } },
+			tools: [{ type: "function", name: "inspect", parameters: { type: "object" } }, { type: "clock" }],
+			include: ["reasoning.encrypted_content"],
+		});
+		const compact = await transformRequestForCodex({ body }, "https://chatgpt.com/backend-api/codex/responses/compact",
+			{ global: {}, models: {} }, true, undefined, { requestTransformMode: "legacy", fastSession: true });
+		expect(compact?.nativeCompaction).toBe(true);
+		expect(compact?.updatedInit.body).toBe(body);
+		const headers = createCodexHeaders(compact?.updatedInit, "fixture-account", "fixture-token", { model: ASTRA_63, nativeCompaction: compact?.nativeCompaction });
+		expect(headers.get("accept")).toBe("application/json");
+		expect(headers.has("x-openai-internal-codex-responses-lite")).toBe(false);
 	});
 
 	it("skips fast-session tuning for a persistent request", async () => {

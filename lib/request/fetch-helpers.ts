@@ -41,7 +41,7 @@ import {
 	GPT_63_ASTRA_MODEL_ID,
 } from "./helpers/model-map.js";
 import { stripEffortSuffix } from "./helpers/effort-suffix.js";
-import { PERSISTENT_WIRE_EFFORT } from "./helpers/persistent-effort.js";
+import { hasPersistentDeadline, PERSISTENT_WIRE_EFFORT } from "./helpers/persistent-effort.js";
 import { canonicalizeFallbackModelKey } from "./helpers/fallback-model-key.js";
 import {
 	applyCyberAccessProgram,
@@ -1068,6 +1068,7 @@ export async function transformRequestForCodex(
 			requestedServiceTier?: string;
 			/** Daybreak program on the wire (`access_programs.cyber`), if any. */
 			requestedCyberAccessProgram?: CyberAccessProgram;
+			nativeCompaction?: true;
 	  }
 	| undefined
 > {
@@ -1088,7 +1089,18 @@ export async function transformRequestForCodex(
 			body = JSON.parse(init.body) as RequestBody;
 		}
 		const originalModel = body.model;
-		const requestTransformMode = options?.requestTransformMode ?? "legacy";
+		// The native endpoint returns a JSON checkpoint. Its tools must stay
+		// top-level, and it rejects the stream/store fields used for chat.
+		if (originalModel === GPT_63_ASTRA_MODEL_ID && hasPersistentDeadline(body.reasoning) &&
+			new URL(url).pathname === "/backend-api/codex/responses/compact") {
+			return {
+				body,
+				updatedInit: { ...(init ?? {}), body: JSON.stringify(body) },
+				nativeCompaction: true,
+			};
+		}
+		// Legacy tuning can strip timing IDs and introduce an incompatible effort.
+		const requestTransformMode = hasPersistentDeadline(body.reasoning) ? "native" : options?.requestTransformMode ?? "legacy";
 		const requestedServiceTier = getRequestedServiceTier(originalModel, body, userConfig);
 		const requestedCyberAccessProgram = getRequestedCyberAccessProgram(originalModel, body, userConfig);
 
@@ -1263,6 +1275,7 @@ export function createCodexHeaders(
         serviceTier?: string;
         /** Sticky-routing token captured earlier in the same turn. */
         turnState?: string;
+        nativeCompaction?: boolean;
     },
 ): Headers {
 	const headers = new Headers(init?.headers ?? {});
@@ -1273,7 +1286,7 @@ export function createCodexHeaders(
 
 	// GPT-5.6, GPT-6 Astra and the Daybreak tiers are served over the
 	// responses-lite path.
-	if (usesResponsesLite(opts?.model)) {
+	if (!opts?.nativeCompaction && usesResponsesLite(opts?.model)) {
 		headers.set(RESPONSES_LITE_HEADER, RESPONSES_LITE_HEADER_VALUE);
 	} else {
 		headers.delete(RESPONSES_LITE_HEADER);
@@ -1343,7 +1356,7 @@ export function createCodexHeaders(
         headers.delete(OPENAI_HEADERS.ORGANIZATION_ID);
     }
 
-    headers.set("accept", "text/event-stream");
+    headers.set("accept", opts?.nativeCompaction ? "application/json" : "text/event-stream");
     return headers;
 }
 

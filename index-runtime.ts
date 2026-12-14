@@ -222,8 +222,8 @@ import {
 	upsertBackendModelIdentityMessage,
 } from "./lib/request/request-transformer.js";
 import {
-	persistentEffortBlocksFallback,
-	resolveStreamLimitsForEffort,
+	persistentReasoningBlocksFallback,
+	resolvePersistentStreamLimits,
 } from "./lib/request/helpers/persistent-effort.js";
 import { TurnStateStore } from "./lib/request/turn-state.js";
 import {
@@ -3024,6 +3024,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 										let requestInit = transformation?.updatedInit ?? baseInit;
 										let transformedBody: RequestBody | undefined = transformation?.body;
 										const requestedServiceTier = transformation?.requestedServiceTier;
+										const nativeCompaction = transformation?.nativeCompaction === true;
 										const requestedCyberAccessProgram = transformation?.requestedCyberAccessProgram;
 										// A Daybreak program is bound to the model it was asked for: never
 										// degrade such a request onto another model.
@@ -3950,6 +3951,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 												? transformedBody.service_tier
 												: undefined,
 										turnState: turnStateRequest.turnState,
+										nativeCompaction,
 									},
 								);
 
@@ -4367,11 +4369,11 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 				customChain: unsupportedCodexFallbackChain,
 				autoFallbackConfig: pluginConfig,
 			});
-			// A persistent-effort request never degrades onto a model without
-			// that effort; the original unsupported-model error is returned.
+			// Persistent reasoning must not silently downgrade; return the
+			// original unsupported-model error if the route is incompatible.
 			const fallbackModel =
 				chainFallbackModel &&
-				persistentEffortBlocksFallback(getOutgoingReasoning(), chainFallbackModel)
+				persistentReasoningBlocksFallback(getOutgoingReasoning(), chainFallbackModel)
 					? undefined
 					: chainFallbackModel;
 			if (chainFallbackModel && !fallbackModel) {
@@ -4826,11 +4828,11 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 					try {
 						// Persistent turns can run for hours; the default non-streaming
 						// caps (45s gap, 5min total) would cut them off.
-						const streamLimits = resolveStreamLimitsForEffort(
-							getOutgoingReasoning()?.effort,
+						const streamLimits = resolvePersistentStreamLimits(
+							getOutgoingReasoning(),
 							{ streamStallTimeoutMs, maxStreamDurationMs },
 						);
-						successResponse = await handleSuccessResponse(response, isStreaming, {
+						successResponse = nativeCompaction ? response : await handleSuccessResponse(response, isStreaming, {
 							signal: abortSignal,
 							streamStallTimeoutMs: streamLimits.streamStallTimeoutMs,
 							maxStreamDurationMs: Math.max(
@@ -4877,7 +4879,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 						return successResponse;
 					}
 
-					if (!isStreaming && emptyResponseMaxRetries > 0) {
+					if (!nativeCompaction && !isStreaming && emptyResponseMaxRetries > 0) {
 						const clonedResponse = successResponse.clone();
 						try {
 							const bodyText = await clonedResponse.text();
@@ -5268,7 +5270,7 @@ async function createPluginRuntime({ client, directory = process.cwd() }: {
 											fallbackToGpt52OnUnsupportedGpt53,
 										});
 										if (!candidate || rejected.has(candidate)) break;
-										if (persistentEffortBlocksFallback(getOutgoingReasoning(), candidate)) {
+										if (persistentReasoningBlocksFallback(getOutgoingReasoning(), candidate)) {
 											rejected.add(candidate);
 											continue;
 										}
