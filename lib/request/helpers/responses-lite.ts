@@ -29,6 +29,7 @@
  * the top level rather than as `additional_tools` are not guaranteed to be
  * honored.
  */
+import { hasPersistentDeadline } from "./persistent-effort.js";
 import {
 	DAYBREAK_BLUE_MODEL_ID,
 	DAYBREAK_RED_MODEL_ID,
@@ -293,6 +294,8 @@ function moveInstructionsIntoInput(body: RequestBody): void {
 	body.instructions = undefined;
 }
 
+const isClock = (tool: unknown) => isRecord(tool) && tool.type === "clock";
+
 /**
  * Rewrite a request body into the responses-lite shape, in place.
  *
@@ -302,15 +305,18 @@ function moveInstructionsIntoInput(body: RequestBody): void {
  */
 export function applyResponsesLite(body: RequestBody): RequestBody {
 	const tools = Array.isArray(body.tools) ? body.tools : [];
+	// The native deadline codec declares the hosted clock at the top level.
+	const clock = hasPersistentDeadline(body.reasoning) ? tools.filter(isClock) : [];
+	const additional = clock.length === 0 ? tools : tools.filter((tool) => !isClock(tool));
 
 	// Codex skips the additional_tools item when the turn has no tools
 	// (openai/codex 6326163b) and groups function tools into one namespace.
 	const prefix: InputItem[] = [];
-	if (tools.length > 0) {
+	if (additional.length > 0) {
 		prefix.push({
 			type: "additional_tools",
 			role: "developer",
-			tools: groupToolsForResponsesLite(tools),
+			tools: groupToolsForResponsesLite(additional),
 		} as unknown as InputItem);
 	}
 
@@ -323,10 +329,8 @@ export function applyResponsesLite(body: RequestBody): RequestBody {
 
 	body.input = [...prefix, ...inputItems(body.input)];
 
-	// Top-level instructions and tools are omitted; both now live in `input`.
-	// `undefined` drops the key entirely on JSON.stringify.
 	body.instructions = undefined;
-	body.tools = undefined;
+	body.tools = clock.length === 0 ? undefined : clock;
 
 	// Lite requests never fan out tool calls.
 	body.parallel_tool_calls = false;
