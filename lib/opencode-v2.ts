@@ -10,6 +10,8 @@
  */
 import { createOpenAI } from "@ai-sdk/openai";
 import { responsesPrompt } from "./opencode-v2-prompt.js";
+import { registerPersistentDeadline } from "./opencode-v2-deadline.js";
+import { GPT_63_ASTRA_MODEL_ID } from "./request/helpers/model-map.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { Integration, type Credential, type Model, type Plugin } from "@opencode/plugin";
@@ -489,12 +491,24 @@ async function setupScopedV2(
 		// The provider record's model inventory feeds the V1 loader's per-model
 		// config map; captured on each transform so the latest snapshot wins.
 		let providerModels: ReadonlyMap<string, Model.Info> | undefined;
+		let providerOptions: Record<string, unknown> | undefined;
+		const loadChatOptions = (model: Model.Info, options: Record<string, unknown>) => loader(resolveAuth, {
+			id: "openai",
+			name: "OpenAI",
+			source: "custom",
+			env: [],
+			models: toV1ProviderModels(providerModels, model),
+			options,
+		});
+		let deadlineOptions: ReturnType<typeof loadChatOptions> | undefined;
 		let connectionImageModels = new Set<string>();
 		track(await context.provider.transform((editor) => {
 			// The record exists even while disabled; the sdk hook needs it either
 			// way, so capture unconditionally and gate only the mutations.
 			const record = editor.get("openai");
 			providerModels = record?.models;
+			providerOptions = record?.provider.settings;
+			deadlineOptions = undefined;
 			const source = record?.sourceConnection;
 			connectionImageModels = new Set(source?.type === "credential" && source.id === routing.connectionID
 				? [...providerModels?.values() ?? []].filter((model) => modelType(model) === "image" && model.enabled).map((model) => model.modelID)
@@ -510,17 +524,7 @@ async function setupScopedV2(
 		}));
 		track(await context.aisdk.hook("sdk", (event) => run(async () => {
 			if (!enabled() || !isCodexChat(event.model)) return;
-			const options = await loader(resolveAuth, {
-				id: "openai",
-				name: "OpenAI",
-				source: "custom",
-				env: [],
-				models: toV1ProviderModels(providerModels, event.model),
-				// V1's provider.options was the provider-level config object; the
-				// hook event's `options` is the same role on this side — the
-				// options the host resolved for this provider's SDK construction.
-				options: event.options,
-			});
+			const options = await loadChatOptions(event.model, event.options);
 			const fetcher = options.fetch;
 			if (typeof fetcher !== "function") throw new Error("Codex request transport could not be initialized");
 			// Forward every OpenAIProviderSettings field the host resolved in
@@ -611,6 +615,35 @@ async function setupScopedV2(
 				});
 			}
 		}));
+
+		await registerPersistentDeadline(context, {
+			enabled: () => enabled() && !controller.signal.aborted &&
+				!(process.env.CODEX_AUTH_ALLOW_OPENAI_BASE_URL === "1" && process.env.OPENAI_BASE_URL?.trim()),
+			pooledPackage: providerPackage,
+			track,
+			send: (init, compact) => run(async () => {
+				const astra = providerModels?.get(GPT_63_ASTRA_MODEL_ID);
+				const selected = routing;
+				if (!astra || controller.signal.aborted) {
+					throw new Error("The pooled Astra connection changed before persistent-24h dispatch");
+				}
+				const pending = deadlineOptions ??= loadChatOptions(astra, providerOptions ?? {});
+				const options = await pending.catch((error: unknown) => {
+					if (deadlineOptions === pending) deadlineOptions = undefined;
+					throw error;
+				});
+				const active = await readRouting();
+				if (controller.signal.aborted || selected !== routing || deadlineOptions !== pending ||
+					(active.kind !== "pool" && active.kind !== "codex") || selected.kind !== active.kind ||
+					selected.connectionID !== active.connectionID || selected.accountID !== active.accountID) {
+					throw new Error("The pooled Astra connection changed before persistent-24h dispatch");
+				}
+				if (typeof options.fetch !== "function" || (options.baseURL !== undefined && options.baseURL !== CODEX_BASE_URL)) {
+					throw new Error("Astra persistent-24h requires the default Codex pool endpoint");
+				}
+				return options.fetch(`${CODEX_BASE_URL}/codex/responses${compact ? "/compact" : ""}`, init);
+			}),
+		});
 
 		if (supportsNativeImages(context.app.version) && typeof context.tool.hook === "function") {
 			track(await context.tool.hook("execute.before", (event) => run(async () => {
